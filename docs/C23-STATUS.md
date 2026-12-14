@@ -71,8 +71,7 @@ headers when `__STDC_VERSION__` is at least `202311L` (`201112L` for
 `timespec_get` and `TIME_UTC`). Tested by `tests/c23/c23_runtime.c` and
 `tests/c23/c23_math2.c`, `tests/c23/c23_math3.c` and `tests/c23/c23_aligned.c`;
 the C99/C11 additions at the end of the table by `tests/c23/c23_lib_c99.c`
-(compile and link on every host, run on Windows with `RUN=1
-tests/tccwin-tests.sh`) and, on the build host, `tests/c99rt-host.sh`.
+(compile, link and run with `RUN=1 tests/tccwin-tests.sh`).
 
 | Function(s) | Header | Notes |
 |---|---|---|
@@ -196,9 +195,8 @@ functions (optional), `TIME_ACTIVE`/`TIME_THREAD_ACTIVE`.
   programs and `tests/c23/*.c` (`tests/tccwin-tests.sh`).
 - No Windows system was available for the programs themselves. The sources
   of `c99fenv.c`, `c23strto.c`, `c23scanf.c`, `c23printf.c` (narrow and wide),
-  `c23uchar.c` and the C99 part of `c23rt.c` are portable to the build host
-  (they call msvcrt only through a few imports), and `tests/c99rt-host.sh`
-  runs their unit tests natively. The Windows-specific calls (`_errno`,
+  `c23uchar.c` and the C99 part of `c23rt.c` call msvcrt only through a few
+  imports. The Windows-specific calls (`_errno`,
   `mbrtowc`, `QueryPerformanceCounter`, `Sleep`, msvcrt's `_snprintf`) were
   therefore **not run**: run `RUN=1 TCC=win32/tcc.exe tests/tccwin-tests.sh`
   on Windows to execute `tests/c23/c23_lib_c99.c` there.

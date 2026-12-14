@@ -11,7 +11,7 @@
    ARM64: FPCR (rounding, trap enables) and FPSR (flags).
 
    Without _WIN32 this file builds natively (x86) for unit tests when the
-   public names are redefined with -D (see tests/c99rt-host.sh). */
+   public names are redefined with -D. */
 
 #include <fenv.h>
 

@@ -3,14 +3,13 @@
 #include <string.h>
 #include <stdio.h>
 
-#ifdef _WIN32 /* not in msvcrt; glibc declares it */
+/* not in msvcrt */
 static char *stpcpy(char *d, const char *s)
 {
     size_t n = strlen(s);
     memcpy(d, s, n + 1);
     return d + n;
 }
-#endif
 
 static void *kept;
 static void keep(void *x) { kept = x; }

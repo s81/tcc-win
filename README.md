@@ -66,20 +66,6 @@ build-tcc.bat -c C:\tcc\tcc.exe -t x86_64
 CI bootstraps x86_64, i386 and arm64 this way in three stages (MSVC, then tcc-win
 twice) and requires the last two stages to be byte-identical.
 
-Cross compilers hosted on Linux:
-
-```bash
-./configure
-```
-
-```bash
-make cross-x86_64-win32 cross-i386-win32 cross-arm64-win32
-```
-
-```bash
-./x86_64-win32-tcc -Bwin32 -Iinclude -L. hello.c -o hello.exe
-```
-
 ## C23 support
 
 Use `-std=c11` or `-std=c99` to get the previous behaviour.
@@ -171,9 +157,7 @@ so the compiler state can be deleted while the code stays callable
   import nothing, and in in-memory code (`-run`, libtcc): there each thread
   gets its own copy on first use, freed when the thread exits or the code is
   unloaded. In-memory code needs a free Win32 TLS slot below 64, and must not
-  switch fibers while using thread-local variables. On ELF targets (x86_64,
-  i386 and arm64 Linux and BSD) in-memory code works the same way, with a
-  pthread key instead of the Win32 slots; macOS is not covered.
+  switch fibers while using thread-local variables.
 - Floating-point constants are converted exactly: decimal and hexadecimal
   literals (`float`, `double` and `long double`, which is `double` on
   Windows), and constant folding of `+ - * /` and of integer-to-floating
