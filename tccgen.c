@@ -168,6 +168,8 @@ static void vpush(CType *type);
 static int gvtst(int inv, int t);
 static void own_res_lost(void);
 static void own_drv_escape(void);
+static struct own_var *own_drv_top(void);
+static void own_hand_on(struct own_var *o);
 static void gen_inline_functions(TCCState *s);
 static void free_inline_functions(TCCState *s);
 static void skip_or_save_block(TokenString **str);
@@ -927,8 +929,9 @@ static void vsetc(CType *type, int r, CValue *vc)
 /* the value is the result of 'strchr(p, c)' (or 'strcpy(p, s)': alias) of
    the plain pointer 'v', see own_derive_peek().  It holds while that
    value is on the value stack at 'sv' ('strchr(p, c) + 1' keeps it, a
-   test or another operator ends it): see own_drv_top() */
-static struct own_drv { struct own_var *v; int alias; SValue *sv; } own_drv, own_drv_stored;
+   test or another operator ends it): see own_drv_top().  'ind': it was
+   dereferenced ('strchr(p, c)[1]'): '&' makes it a pointer into 'p' again */
+static struct own_drv { struct own_var *v; int alias, ind; SValue *sv; } own_drv, own_drv_stored;
 static int own_drv_keep; /* the store is followed by the caller (decl) */
 
 ST_FUNC void vswap(void)
@@ -947,6 +950,8 @@ ST_FUNC void vswap(void)
 ST_FUNC void vpop(void)
 {
     int v;
+    if (own_drv.sv >= vtop)
+        own_drv.v = NULL; /* that value is gone */
     v = vtop->r & VT_VALMASK;
 #if defined(TCC_TARGET_I386) || defined(TCC_TARGET_X86_64)
     /* for x86, we need to pop the FP stack */
@@ -1035,6 +1040,8 @@ ST_FUNC void vrotb(int n)
     tmp = vtop[-n];
     memmove(vtop - n, vtop - n + 1, sizeof *vtop * n);
     vtop[0] = tmp;
+    if (own_drv.sv >= vtop - n && own_drv.sv <= vtop) /* it moves along */
+        own_drv.sv = own_drv.sv == vtop - n ? vtop : own_drv.sv - 1;
 }
 
 /* rotate the top stack element into position n-1 */
@@ -1047,6 +1054,8 @@ ST_FUNC void vrott(int n)
     tmp = vtop[0];
     memmove(vtop - n + 1, vtop - n, sizeof *vtop * n);
     vtop[-n] = tmp;
+    if (own_drv.sv >= vtop - n && own_drv.sv <= vtop) /* it moves along */
+        own_drv.sv = own_drv.sv == vtop ? vtop - n : own_drv.sv + 1;
 }
 
 /* reverse order of the the first n stack elements */
@@ -1055,6 +1064,8 @@ ST_FUNC void vrev(int n)
     int i;
     SValue tmp;
     vcheck_cmp();
+    if (own_drv.sv > vtop - n && own_drv.sv <= vtop) /* it moves along */
+        own_drv.sv = vtop - n + 1 + (vtop - own_drv.sv);
     for (i = 0, n = -n; i > ++n; --i)
         tmp = vtop[i], vtop[i] = vtop[n], vtop[n] = tmp;
 }
@@ -1114,7 +1125,8 @@ static int gvtst(int inv, int t)
     int op, x, u;
 
     own_res_lost(); /* 'if (malloc(n))' */
-    own_drv.v = NULL; /* 'strchr(p, c) ? a : b' points into neither */
+    if (own_drv.sv >= vtop) /* not a lower operand: 'strchr(p, c) + (x ? 1 : 0)' */
+        own_drv.v = NULL; /* 'strchr(p, c) ? a : b' points into neither */
     gvtst_set(inv, t);
     t = vtop->jtrue, u = vtop->jfalse;
     if (inv)
@@ -3378,6 +3390,8 @@ ST_FUNC void gen_op(int op)
         && (vtop[-1].type.t & VT_BTYPE) == VT_PTR
         && (vtop[0].type.t & VT_BTYPE) != VT_PTR))
         own_drv.v = NULL;
+    else if (own_drv.v && own_drv.sv == vtop - 1 && !own_drv.ind)
+        own_drv.alias = 0; /* 'strcpy(p, s) + n' points into 'p' */
     nd_call = 0;
     if (((vtop[-1].type.t | vtop[0].type.t) & VT_BITINT) && gen_op_bitint(op))
         return;
@@ -4093,8 +4107,12 @@ ST_FUNC void vstore(void)
     int sbt, dbt, ft, r, size, align, bit_size, bit_pos, delayed_cast;
 
     own_res_stored = own_res_call; /* see own_impl_new() */
+    /* an earlier store in the initializer ('char *q = (struct S){ .f =
+       strchr(p, c) }.f;') was not the declaration's own: not followed */
+    if (own_drv_stored.v)
+        own_hand_on(own_drv_stored.v);
     own_drv_stored.v = NULL;
-    if (own_drv_keep && own_drv.v && own_drv.sv == vtop)
+    if (own_drv_keep && own_drv_top())
         own_drv_stored = own_drv, own_drv.v = NULL;
     else
         own_drv_escape(); /* stored where it is not followed */
@@ -4420,6 +4438,7 @@ struct own_var {
                       one resource: releasing one releases all */
     int grp_pos;   /* tok_count where it joined the group */
     int did;       /* id of the pointers derived from it ('q = p + 1') */
+    int odid, odid_pos; /* 'did' before a new value, and tok_count then */
     int dgrp;      /* derived: 'did' of the pointer it points into */
     int dpos;      /* tok_count where it was derived */
     unsigned char cacq; /* plain pointer tracked from a block nested in the
@@ -5488,19 +5507,37 @@ static void own_alias(struct own_var *dst, struct own_var *src)
 /* the value on top of the value stack is still 'strchr(p, c)' ... */
 static struct own_var *own_drv_top(void)
 {
-    return own_drv.v && own_drv.sv == vtop && own_drv.v->impl && !nocode_wanted
-        ? own_drv.v : NULL;
+    return own_drv.v && own_drv.sv == vtop && !own_drv.ind && own_drv.v->impl
+        && !nocode_wanted ? own_drv.v : NULL;
 }
 
 /* ... and is handed on where it is not followed (returned, passed to a
    function that may keep it, stored in an untracked place): it may keep
    'p' alive, so 'p' is not tracked any more */
+static void own_hand_on(struct own_var *o)
+{
+    int i, j, d = 0;
+    if (!o || nocode_wanted || o->st == OWN_MOVED)
+        return;
+    own_grp_set(o, OWN_UNTR);
+    /* 'q = p + 1; keep(strchr(q, c));': the memory of 'p' too */
+    for (i = 0; i < own_n; ++i)
+        if (own_vars[i].dgrp && (&own_vars[i] == o
+            || (o->grp && own_vars[i].grp == o->grp)))
+            d = own_vars[i].dgrp;
+    if (d)
+        for (j = 0; j < own_n; ++j)
+            if (own_vars[j].did == d && own_vars[j].st != OWN_UNTR)
+                own_hand_on(&own_vars[j]);
+}
+
 static void own_drv_escape(void)
 {
     struct own_var *o = own_drv_top();
+    if (own_drv.v && own_drv.sv < vtop)
+        return; /* a lower operand, not this value: still followed */
     own_drv.v = NULL;
-    if (o && o->st != OWN_MOVED)
-        own_grp_set(o, OWN_UNTR);
+    own_hand_on(o);
 }
 
 /* 'o' gets a new value: it is no longer an alias nor derived, and the
@@ -5522,6 +5559,8 @@ static void own_newval(struct own_var *o)
                         own_vars[j].dgrp = m->did;
             break;
         }
+    if (o->did)
+        o->odid = o->did, o->odid_pos = tok_count;
     o->grp = o->dgrp = o->did = 0;
 }
 
@@ -6790,6 +6829,9 @@ static void own_restore(struct own_snap *sn)
             own_vars[i].grp = 0; /* made after the snapshot */
         if (own_vars[i].dgrp && own_vars[i].dpos > sn->pos)
             own_vars[i].dgrp = 0;
+        /* a new value given after the snapshot ('if (c) p = o;') */
+        if (own_vars[i].odid && own_vars[i].odid_pos > sn->pos)
+            own_vars[i].did = own_vars[i].odid, own_vars[i].odid = 0;
     }
     for (i = 0; i < sn->n && i < own_n; ++i)
         if (!own_vars[i].gone)
@@ -8604,7 +8646,10 @@ static CType *type_decl(CType *type, AttributeDef *ad, int *v, int td)
 ST_FUNC void indir(void)
 {
     own_res_lost(); /* '*malloc(n)', 'strdup(s)->x' */
-    own_drv.v = NULL;
+    if (own_drv.v && own_drv.sv == vtop)
+        own_drv.ind = 1; /* '&strchr(p, c)[1]' may follow */
+    else if (own_drv.sv >= vtop)
+        own_drv.v = NULL;
     if ((vtop->type.t & VT_BTYPE) != VT_PTR) {
         if ((vtop->type.t & VT_BTYPE) == VT_FUNC)
             return;
@@ -9177,6 +9222,8 @@ ST_FUNC void unary(void)
           vtop->sym->a.addrtaken = 1;
         mk_pointer(&vtop->type);
         gaddrof();
+        if (own_drv.v && own_drv.sv == vtop && own_drv.ind)
+            own_drv.ind = 0, own_drv.alias = 0; /* '&strchr(p, c)[1]': into 'p' */
         break;
     case '!':
         next();
@@ -9853,8 +9900,9 @@ special_math_val:
                         own_drv.v = NULL;
                         expr_eq();
                         own_lending = NULL, own_noesc = NULL, own_argv = NULL;
-                        if (nb_args == 0 && own_drv_al >= 0 && !own_drv_src)
-                            own_drv_src = own_drv_top(); /* 'strchr(strchr(p, c), d)' */
+                        if (nb_args == 0 && own_drv_al >= 0 && !own_drv_src
+                            && (own_drv_src = own_drv_top()) && !own_drv.alias)
+                            own_drv_al = 0; /* 'strcpy(strchr(p, c), s)': into 'p' */
                         if (noret)
                             own_drv.v = NULL; /* 'puts(strchr(p, c))' */
                         own_drv_escape(); /* 'keep(strchr(p, c))' */
@@ -9907,8 +9955,9 @@ special_math_val:
                         own_drv.v = NULL;
                         expr_eq();
                         own_lending = NULL, own_noesc = NULL, own_argv = NULL;
-                        if (nb_args == 0 && own_drv_al >= 0 && !own_drv_src)
-                            own_drv_src = own_drv_top(); /* 'strchr(strchr(p, c), d)' */
+                        if (nb_args == 0 && own_drv_al >= 0 && !own_drv_src
+                            && (own_drv_src = own_drv_top()) && !own_drv.alias)
+                            own_drv_al = 0; /* 'strcpy(strchr(p, c), s)': into 'p' */
                         if (noret)
                             own_drv.v = NULL; /* 'puts(strchr(p, c))' */
                         own_drv_escape(); /* 'keep(strchr(p, c))' */
@@ -9998,7 +10047,7 @@ special_math_val:
                     ? callee->v : 0;
                 if (own_drv_al >= 0) {
                     own_drv.v = own_drv_src, own_drv.alias = own_drv_al;
-                    own_drv.sv = vtop;
+                    own_drv.sv = vtop, own_drv.ind = 0;
                 } else {
                     own_drv = drv0; /* the arguments do not end it */
                     if (own_drv.sv >= vtop)
@@ -10252,7 +10301,8 @@ static void expr_cond(void)
            value that is not followed */
         if (tok == ':' && gnu_ext)
             own_drv_escape();
-        own_drv.v = NULL;
+        if (own_drv.sv >= vtop)
+            own_drv.v = NULL;
         ++own_cond;
 	c = condition_3way();
         g = (tok == ':' && gnu_ext);
@@ -13268,8 +13318,7 @@ static int decl(int l)
                                 if (dmv == sdrv)
                                     sdrv = NULL; /* followed in 'io' */
                             }
-                            if (sdrv && sdrv->st != OWN_MOVED)
-                                own_grp_set(sdrv, OWN_UNTR); /* not followed */
+                            own_hand_on(sdrv); /* not followed */
                             own_res_stored = 0;
                         } else
                         decl_initializer_alloc(&type, &ad, r, has_init, v, l);
