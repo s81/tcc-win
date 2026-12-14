@@ -9,13 +9,19 @@
 # of their directory; all other files must compile cleanly.
 
 top=$(cd "$(dirname "$0")/.." && pwd)
-: "${TCC:=$top/win32/tcc.exe}"
+# TCC may hold options ('TCC="sh tcc-retry.sh"'): it is split into words;
+# the default is one path, which may contain spaces
+if [ -n "$TCC" ]; then
+    run_tcc() { $TCC "$@"; }
+else
+    run_tcc() { "$top/win32/tcc.exe" "$@"; }
+fi
 tmp=${TMPDIR:-/tmp}/tccwin-tests.$$
 mkdir -p "$tmp"
 fail=0
 
 check_ok() { # dir file [flags]
-    if out=$(cd "$1" && $TCC $3 "$2" -o "$tmp/t.exe" 2>&1) && [ -z "$out" ]; then
+    if out=$(cd "$1" && run_tcc $3 "$2" -o "$tmp/t.exe" 2>&1) && [ -z "$out" ]; then
         if [ -n "$RUN" ] && { "$tmp/t.exe" >"$tmp/out.txt" 2>&1; rc=$?; [ $rc -ne 0 ]; }; then
             echo "FAIL (run) $2 (exit code $rc)"; cat "$tmp/out.txt"; fail=1
         else
@@ -52,21 +58,21 @@ check_ok "$top/tests/c23" c23_final.c -Wall
 check_ok "$top/tests/c23" c23_nan.c -Wall
 check_ok "$top/tests/c23" knr_c17.c "-std=c17 -Wall"
 # [[nodiscard]] / [[deprecated]] diagnostics (warnings, silenced by -w)
-out=$(cd "$top/tests/c23" && $TCC -c warn_attrs.c -o "$tmp/t.o" 2>&1)
+out=$(cd "$top/tests/c23" && run_tcc -c warn_attrs.c -o "$tmp/t.o" 2>&1)
 want="8: warning: ignoring return value of 'f' declared with attribute 'nodiscard'
 11: warning: ignoring return value of 'g' declared with attribute 'nodiscard'
 12: warning: 'h' is deprecated: use h2
 13: warning: 'OLD' is deprecated: old type
 13: warning: 'gv' is deprecated"
 if [ "$(echo "$out" | sed 's/^[^:]*:\([0-9]*:\)/\1/')" = "$want" ] \
-   && [ -z "$(cd "$top/tests/c23" && $TCC -w -c warn_attrs.c -o "$tmp/t.o" 2>&1)" ]; then
+   && [ -z "$(cd "$top/tests/c23" && run_tcc -w -c warn_attrs.c -o "$tmp/t.o" 2>&1)" ]; then
     echo "ok   warn_attrs.c (nodiscard/deprecated warnings)"
 else
     echo "FAIL warn_attrs.c: got: $out"; fail=1
 fi
 # an [[owner]] result that is discarded is a leak: an error for each call,
 # compilation goes on; '(void)' silences it
-out=$(cd "$top/tests/ownership" && $TCC -c err_discard.c -o "$tmp/t.o" 2>&1); rc=$?
+out=$(cd "$top/tests/ownership" && run_tcc -c err_discard.c -o "$tmp/t.o" 2>&1); rc=$?
 m="is an owner and is discarded (leak): release or keep it, or cast it to void"
 want="7: error: result of 'malloc' $m
 8: error: result of 'strdup' $m
@@ -82,7 +88,7 @@ for f in "$top"/tests/ownership/ok_*.c; do
 done
 for dir in c23 ownership; do
     while read -r name msg; do
-        out=$(cd "$top/tests/$dir" && $TCC -c "$name" -o "$tmp/t.o" 2>&1)
+        out=$(cd "$top/tests/$dir" && run_tcc -c "$name" -o "$tmp/t.o" 2>&1)
         case "$out" in
         *"error: $msg"*) echo "ok   $name (rejected)" ;;
         *) echo "FAIL $name: expected error '$msg', got: $out"; fail=1 ;;
@@ -91,7 +97,7 @@ for dir in c23 ownership; do
 done
 
 # all ownership errors of a file are reported in one run, one per variable
-out=$(cd "$top/tests/ownership" && $TCC -c err_multi.c -o "$tmp/t.o" 2>&1)
+out=$(cd "$top/tests/ownership" && run_tcc -c err_multi.c -o "$tmp/t.o" 2>&1)
 n=$(printf '%s\n' "$out" | grep -c "error:")
 if [ "$n" = 4 ]; then
     echo "ok   err_multi.c (4 errors in one run)"
