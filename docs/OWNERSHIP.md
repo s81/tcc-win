@@ -263,16 +263,23 @@ p[0] = 0;       // error: use of pointer 'p' after it was released (released at 
 ```
 
 An alias made in only one branch of an `if` (or in a loop body) ends after
-it: `q` is then not checked any more. The result of `strcpy`, `strncpy`,
+it: `q` is then not checked any more, but a release through it in that
+branch still counts for `p`. The result of `strcpy`, `strncpy`,
 `strcat`, `strncat`, `memcpy`, `memmove` and `memset` (and their `wcs`/`wmem`
 forms) is their first argument, so `q = strcpy(p, s)` is an alias too.
 
 **Derived pointers.** A pointer into the memory of a plain pointer `p`,
-made by `q = p + n`, `q = p - n`, `q = &p[i]` or by the result of `strchr`,
-`strrchr`, `strstr`, `strpbrk`, `memchr`, `stpcpy` (and their `wcs`/`wmem`
-forms) with `p` as the first argument, owns nothing: it is never a leak and
-cannot release the memory, but it is invalid once `p` (or an alias of it)
-is released. Pointers derived from it are invalid then too.
+made by `q = p + n`, `q = p - n`, `q = &p[i]` (also `&p[i].f` and `[j]` of
+array members, not `&p[i][j]` of a `char **p`) or by the result of
+`strchr`, `strrchr`, `strstr`, `strpbrk`, `memchr`, `stpcpy` (and their
+`wcs`/`wmem` forms) with `p` as the first argument, also `+ n` or `- n` of
+it, owns nothing: it is never a leak and cannot release the memory, but it
+is invalid once `p` (or an alias of it) is released. Pointers derived from
+it are invalid then too. When `p` gets a new value, the pointers derived
+from its old value point into the memory of its old aliases. A result of
+these functions that is returned, passed to another function or stored in
+an untracked place hands `p` on; one that is only tested
+(`if (strchr(p, c))`, `strchr(p, c) ? a : b`) makes nothing.
 
 ```c
 char *q = strchr(p, ':');
