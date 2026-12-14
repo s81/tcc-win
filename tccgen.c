@@ -942,21 +942,40 @@ static int own_ndrv_out;
 /* 'own_drv' becomes an outer value: a new one follows above it */
 static void own_drv_push(void)
 {
-    if (own_drv.v && own_ndrv_out < OWN_DRV_OUT)
+    if (own_drv.v) {
+        if (own_ndrv_out == OWN_DRV_OUT) /* the oldest is not followed */
+            memmove(own_drv_out, own_drv_out + 1,
+                sizeof *own_drv_out * --own_ndrv_out);
         own_drv_out[own_ndrv_out++] = own_drv;
+    }
     own_drv.v = NULL;
+}
+
+/* forget the outer values at 'lim' or above: they left the value stack
+   (stack moves may have put them in any order) */
+static void own_drv_trim(SValue *lim)
+{
+    int i, k;
+    for (i = k = 0; i < own_ndrv_out; ++i)
+        if (own_drv_out[i].sv < lim)
+            own_drv_out[k++] = own_drv_out[i];
+    own_ndrv_out = k;
 }
 
 /* forget the values that are no longer on the value stack, and make the
    topmost one that is the current one */
 static void own_drv_norm(void)
 {
+    int i, k;
     if (own_drv.v && own_drv.sv > vtop)
         own_drv.v = NULL;
-    while (!own_drv.v && own_ndrv_out) {
-        own_drv = own_drv_out[--own_ndrv_out];
-        if (own_drv.sv > vtop)
-            own_drv.v = NULL;
+    own_drv_trim(vtop + 1);
+    if (!own_drv.v && own_ndrv_out) {
+        for (k = 0, i = 1; i < own_ndrv_out; ++i)
+            if (own_drv_out[i].sv > own_drv_out[k].sv)
+                k = i;
+        own_drv = own_drv_out[k];
+        own_drv_out[k] = own_drv_out[--own_ndrv_out];
     }
 }
 
@@ -988,8 +1007,7 @@ ST_FUNC void vpop(void)
     int v;
     if (own_drv.v && own_drv.sv >= vtop)
         own_drv.v = NULL; /* that value is gone */
-    while (own_ndrv_out && own_drv_out[own_ndrv_out - 1].sv >= vtop)
-        --own_ndrv_out;
+    own_drv_trim(vtop);
     v = vtop->r & VT_VALMASK;
 #if defined(TCC_TARGET_I386) || defined(TCC_TARGET_X86_64)
     /* for x86, we need to pop the FP stack */
@@ -4559,7 +4577,7 @@ static int own_addrof; /* 1: the next name follows a "&", 2: a "*" */
 /* owner whose use does not create an alias (null test, [[borrow]] argument) */
 static struct own_var *own_noesc;
 static struct own_var *own_argv; /* plain pointer passed as an argument */
-static int own_in_return; /* parsing the value of 'return' */
+static struct own_var *own_retv; /* the value of 'return' is this pointer */
 static struct own_var *own_pending; /* variable that is about to be assigned */
 static struct own_snap *own_brk, *own_sw;
 static struct own_snap *own_cont; /* states at 'continue' of the loop */
@@ -5697,7 +5715,7 @@ static void own_use_o(struct own_var *o, int addrof)
                which then owns the resource: not checked any more.  One
                that is returned or passed on ('q = p + 1; return q;') keeps
                the memory it points into too */
-            if (o->dgrp && (o == own_argv || own_in_return))
+            if (o->dgrp && (o == own_argv || o == own_retv))
                 own_hand_on(o);
             else
                 own_grp_set(o, OWN_UNTR);
@@ -6943,13 +6961,24 @@ static void own_acc(struct own_snap *acc, int live)
     if (!live)
         return;
     for (i = 0; i < acc->n && i < own_n; ++i) {
-        int st = own_acc_st(&own_vars[i], acc);
+        struct own_var *o = &own_vars[i];
+        int st = own_acc_st(o, acc);
         if (acc->live) {
             acc->st[i] = own_join(acc->st[i], st);
-            acc->of[i] |= own_vars[i].of; /* borrowed on any path */
+            acc->of[i] |= o->of; /* borrowed on any path */
+            /* links: those of all paths; one that differs ends
+               ('if (c) q = a; else q = b;': no longer an alias of 'p') */
+            if (acc->grp[i] != o->grp)
+                acc->grp[i] = 0;
+            if (acc->did[i] != o->did)
+                acc->did[i] = 0;
+            if (acc->dgrp[i] != o->dgrp)
+                acc->dgrp[i] = 0;
         } else {
             acc->st[i] = st;
-            acc->of[i] = own_vars[i].of;
+            acc->of[i] = o->of;
+            acc->grp[i] = o->grp, acc->grp_pos[i] = o->grp_pos;
+            acc->did[i] = o->did, acc->dgrp[i] = o->dgrp, acc->dpos[i] = o->dpos;
         }
     }
     /* plain pointers first tracked inside the statement: by symbol */
@@ -8722,7 +8751,7 @@ ST_FUNC void indir(void)
 {
     own_res_lost(); /* '*malloc(n)', 'strdup(s)->x' */
     own_drv_norm();
-    if (own_drv.v && own_drv.sv == vtop)
+    if (own_drv.v && own_drv.sv == vtop && !own_drv.ind)
         own_drv.ind = 1; /* '&strchr(p, c)[1]' may follow */
     else if (own_drv.v && own_drv.sv >= vtop)
         own_drv.v = NULL;
@@ -11047,8 +11076,7 @@ again:
     /* a statement in a statement expression: the values of the
        expression around it stay ('strchr(p, c) + ({ ... })') */
     own_drv_push();
-    while (own_ndrv_out && own_drv_out[own_ndrv_out - 1].sv > vtop)
-        --own_ndrv_out;
+    own_drv_trim(vtop + 1);
     while (tok == '[' && parse_c23_attribute(NULL))
         ; /* C23 attribute declaration/statement */
     t = tok;
@@ -11157,9 +11185,12 @@ again:
             mv = own_peek(0);
             if (mv)
                 own_kids_check(mv, 0);
-            own_in_return = 1;
-            gexpr();
-            own_in_return = 0;
+            {
+                struct own_var *r0 = own_retv; /* 'return ({ ... return q; ... });' */
+                own_retv = mv;
+                gexpr();
+                own_retv = r0;
+            }
             own_drv_escape(); /* 'return strchr(p, c);' hands 'p' on */
             own_return(mv);
             own_res_call = 0; /* 'return malloc(n);' hands it on */
