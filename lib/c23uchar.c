@@ -11,10 +11,7 @@
      bits 28..31  0: initial; 1..3: that many incomplete input bytes in
                   bits 0..23; 4: a low surrogate in bits 0..15 (c16);
                   5..7: 1..3 UTF-8 continuation bytes still to be
-                  delivered, in bits 0..23 (c8)
-
-   Without _WIN32 this builds against the host C library for tests (rename
-   the public names with -D). */
+                  delivered, in bits 0..23 (c8) */
 
 #include <stddef.h>
 #include <stdint.h>

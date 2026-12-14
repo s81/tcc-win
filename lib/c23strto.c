@@ -9,10 +9,7 @@
    0b/0B (opt out with -D__TCC_MSVCRT_STRTO); the plain names keep the C17
    meaning.
 
-   wcstof and wcstold (msvcrt has only wcstod) are here too.
-
-   Without _WIN32 this builds against the host C library for unit tests
-   (rename the public names with -D). */
+   wcstof and wcstold (msvcrt has only wcstod) are here too. */
 
 #include <stddef.h>
 #include <stdint.h>

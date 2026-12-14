@@ -1,14 +1,15 @@
 #!/bin/sh
 # tcc-win tests: C23 features and [[owner]] ownership checking.
 #
-#   tests/tccwin-tests.sh                 use ./x86_64-win32-tcc (cross, compile+link only)
-#   TCC="win32/tcc.exe" RUN=1 tests/tccwin-tests.sh     on Windows: also run the programs
+#   tests/tccwin-tests.sh                 use win32/tcc.exe (compile and link only)
+#   RUN=1 tests/tccwin-tests.sh           also run the programs
+#   TCC="path/to/tcc.exe" tests/tccwin-tests.sh
 #
 # Files err_*.c must be rejected with the diagnostic given in the expect.txt
 # of their directory; all other files must compile cleanly.
 
 top=$(cd "$(dirname "$0")/.." && pwd)
-: "${TCC:=$top/x86_64-win32-tcc -B$top/win32 -I$top/include -L$top}"
+: "${TCC:=$top/win32/tcc.exe}"
 tmp=${TMPDIR:-/tmp}/tccwin-tests.$$
 mkdir -p "$tmp"
 fail=0
