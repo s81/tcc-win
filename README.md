@@ -192,8 +192,9 @@ so the build passes `-fgoto` whenever tcc-win compiles them (`Makefile`,
 tests/tccwin-tests.sh
 ```
 
-runs `tests/c23/` and `tests/ownership/` with the cross compiler (compile and
-link only; the CI executes them on Windows). With `RUN=1` and a native `TCC=...` it also executes the programs.
+runs `tests/c23/` and `tests/ownership/` with `win32/tcc.exe` (compile and
+link only; `TCC=...` picks another compiler). With `RUN=1` it also executes
+the programs, as CI does.
 The upstream test suite runs with `make test` after a native build, and on
 Windows with `tests/test-win32.bat` (needs `make`, `sh` and gcc or clang as
 reference compiler). CI runs it on x86_64, i386 and arm64 Windows.

@@ -14,10 +14,7 @@
    -D__TCC_MSVCRT_SCANF).  Not supported: the 'n$' form and multibyte
    state across calls.  After a "0x" or "0b" prefix a digit must follow,
    else the conversion fails (the prefix stays consumed: one character of
-   push-back is all a stream guarantees).
-
-   Without _WIN32 this builds against the host C library for tests
-   (rename the public names with -D). */
+   push-back is all a stream guarantees). */
 
 #include <stddef.h>
 #include <stdarg.h>

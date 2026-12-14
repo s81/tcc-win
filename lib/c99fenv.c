@@ -8,10 +8,7 @@
    exceptions unmasked (via _controlfp) no signal is delivered.
    long double is double on these targets.
 
-   ARM64: FPCR (rounding, trap enables) and FPSR (flags).
-
-   Without _WIN32 this file builds natively (x86) for unit tests when the
-   public names are redefined with -D. */
+   ARM64: FPCR (rounding, trap enables) and FPSR (flags). */
 
 #include <fenv.h>
 

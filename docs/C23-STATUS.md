@@ -191,12 +191,10 @@ functions (optional), `TIME_ACTIVE`/`TIME_THREAD_ACTIVE`.
 
 ## How the C99/C11/C23 library additions were checked
 
-- The x86_64-win32 and i386-win32 compilers compile and link the probe
-  programs and `tests/c23/*.c` (`tests/tccwin-tests.sh`).
-- No Windows system was available for the programs themselves. The sources
-  of `c99fenv.c`, `c23strto.c`, `c23scanf.c`, `c23printf.c` (narrow and wide),
-  `c23uchar.c` and the C99 part of `c23rt.c` call msvcrt only through a few
-  imports. The Windows-specific calls (`_errno`,
-  `mbrtowc`, `QueryPerformanceCounter`, `Sleep`, msvcrt's `_snprintf`) were
-  therefore **not run**: run `RUN=1 TCC=win32/tcc.exe tests/tccwin-tests.sh`
-  on Windows to execute `tests/c23/c23_lib_c99.c` there.
+- CI builds the x86_64, i386 and arm64 compilers on Windows and, with
+  `RUN=1 tests/tccwin-tests.sh`, compiles, links and runs `tests/c23/*.c`,
+  including `tests/c23/c23_lib_c99.c`. This runs
+  `c99fenv.c`, `c23strto.c`, `c23scanf.c`, `c23printf.c` (narrow and wide),
+  `c23uchar.c` and the C99 part of `c23rt.c` against msvcrt, with their
+  Windows-specific calls (`_errno`, `mbrtowc`, `QueryPerformanceCounter`,
+  `Sleep`, msvcrt's `_snprintf`).
