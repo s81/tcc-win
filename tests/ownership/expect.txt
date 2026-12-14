@@ -96,3 +96,6 @@ err_plain_derived_strchr.c use of pointer 'q' after the memory it points into wa
 err_plain_derived_index.c use of pointer 'q' after the memory it points into was released
 err_plain_derived_chain.c use of pointer 'r' after the memory it points into was released
 err_plain_derived_strcpy.c use of pointer 'p' after it was released
+err_plain_alias_branch_free.c use of pointer 'p' after it was released
+err_plain_derived_newval.c use of pointer 'e' after the memory it points into was released
+err_plain_derived_member.c use of pointer 'q' after the memory it points into was released
