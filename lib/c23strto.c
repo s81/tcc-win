@@ -12,7 +12,7 @@
    wcstof and wcstold (msvcrt has only wcstod) are here too.
 
    Without _WIN32 this builds against the host C library for unit tests
-   (rename the public names with -D, see tests/c99rt-host.sh). */
+   (rename the public names with -D). */
 
 #include <stddef.h>
 #include <stdint.h>

@@ -54,8 +54,7 @@ through it. The macro `__TCC_OWNERSHIP__` and `__has_c_attribute(owner)`,
 when the feature is available.
 
 **The C library's allocation functions** get their ownership from tcc
-itself, whatever header declares them (tcc-win's on Windows, the system's,
-e.g. glibc, on Linux): `free`, `free_sized` and `free_aligned_sized` take an
+itself, whatever header declares them: `free`, `free_sized` and `free_aligned_sized` take an
 owner, so `free(p)` releases `p`; `realloc` takes one as `[[tcc::realloc]]`
 (see *Reallocation*); `malloc`, `calloc`, `realloc`, `reallocarray`,
 `aligned_alloc`, `strdup`, `strndup`, `wcsdup` and the msvcrt variants

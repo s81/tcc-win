@@ -17,7 +17,7 @@
    push-back is all a stream guarantees).
 
    Without _WIN32 this builds against the host C library for tests
-   (rename the public names with -D, see tests/c99rt-host.sh). */
+   (rename the public names with -D). */
 
 #include <stddef.h>
 #include <stdarg.h>

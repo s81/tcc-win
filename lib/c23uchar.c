@@ -14,7 +14,7 @@
                   delivered, in bits 0..23 (c8)
 
    Without _WIN32 this builds against the host C library for tests (rename
-   the public names with -D, see tests/c99rt-host.sh). */
+   the public names with -D). */
 
 #include <stddef.h>
 #include <stdint.h>
