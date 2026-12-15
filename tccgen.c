@@ -942,21 +942,40 @@ static int own_ndrv_out;
 /* 'own_drv' becomes an outer value: a new one follows above it */
 static void own_drv_push(void)
 {
-    if (own_drv.v && own_ndrv_out < OWN_DRV_OUT)
+    if (own_drv.v) {
+        if (own_ndrv_out == OWN_DRV_OUT) /* the oldest is not followed */
+            memmove(own_drv_out, own_drv_out + 1,
+                sizeof *own_drv_out * --own_ndrv_out);
         own_drv_out[own_ndrv_out++] = own_drv;
+    }
     own_drv.v = NULL;
+}
+
+/* forget the outer values at 'lim' or above: they left the value stack
+   (stack moves may have put them in any order) */
+static void own_drv_trim(SValue *lim)
+{
+    int i, k;
+    for (i = k = 0; i < own_ndrv_out; ++i)
+        if (own_drv_out[i].sv < lim)
+            own_drv_out[k++] = own_drv_out[i];
+    own_ndrv_out = k;
 }
 
 /* forget the values that are no longer on the value stack, and make the
    topmost one that is the current one */
 static void own_drv_norm(void)
 {
+    int i, k;
     if (own_drv.v && own_drv.sv > vtop)
         own_drv.v = NULL;
-    while (!own_drv.v && own_ndrv_out) {
-        own_drv = own_drv_out[--own_ndrv_out];
-        if (own_drv.sv > vtop)
-            own_drv.v = NULL;
+    own_drv_trim(vtop + 1);
+    if (!own_drv.v && own_ndrv_out) {
+        for (k = 0, i = 1; i < own_ndrv_out; ++i)
+            if (own_drv_out[i].sv > own_drv_out[k].sv)
+                k = i;
+        own_drv = own_drv_out[k];
+        own_drv_trim(own_drv.sv);
     }
 }
 
@@ -988,8 +1007,7 @@ ST_FUNC void vpop(void)
     int v;
     if (own_drv.v && own_drv.sv >= vtop)
         own_drv.v = NULL; /* that value is gone */
-    while (own_ndrv_out && own_drv_out[own_ndrv_out - 1].sv >= vtop)
-        --own_ndrv_out;
+    own_drv_trim(vtop);
     v = vtop->r & VT_VALMASK;
 #if defined(TCC_TARGET_I386) || defined(TCC_TARGET_X86_64)
     /* for x86, we need to pop the FP stack */
@@ -4543,6 +4561,7 @@ struct own_snap {
     Sym *xs[OWN_SNAPX];
     int xoff[OWN_SNAPX]; /* 'off' of members (isub), else -1 */
     unsigned char xst[OWN_SNAPX];
+    int xgrp[OWN_SNAPX], xdgrp[OWN_SNAPX]; /* links, if the same on all paths */
 };
 /* the borrows that are passed to the function call being parsed */
 struct own_call {
@@ -4559,7 +4578,7 @@ static int own_addrof; /* 1: the next name follows a "&", 2: a "*" */
 /* owner whose use does not create an alias (null test, [[borrow]] argument) */
 static struct own_var *own_noesc;
 static struct own_var *own_argv; /* plain pointer passed as an argument */
-static int own_in_return; /* parsing the value of 'return' */
+static int own_out; /* parsing a returned or passed on value that may hold a pointer */
 static struct own_var *own_pending; /* variable that is about to be assigned */
 static struct own_snap *own_brk, *own_sw;
 static struct own_snap *own_cont; /* states at 'continue' of the loop */
@@ -5697,7 +5716,7 @@ static void own_use_o(struct own_var *o, int addrof)
                which then owns the resource: not checked any more.  One
                that is returned or passed on ('q = p + 1; return q;') keeps
                the memory it points into too */
-            if (o->dgrp && (o == own_argv || own_in_return))
+            if (o->dgrp && (o == own_argv || own_out))
                 own_hand_on(o);
             else
                 own_grp_set(o, OWN_UNTR);
@@ -5934,6 +5953,37 @@ static int own_scan(int *tk, int end1, int end2)
     begin_macro(ts, 1);
     next();
     return r;
+}
+
+static int own_holds_ptr(CType *type)
+{
+    int bt = type->t & VT_BTYPE;
+    return bt == VT_PTR || bt == VT_STRUCT;
+}
+
+/* 'own_out' for an argument: may the callee keep a pointer in it?  'drv':
+   its result points into this argument, so it goes where the result goes */
+static int own_arg_out(Sym *sa, int noret, int drv)
+{
+    if (drv || (!sa && !noret))
+        return own_out;
+    return !noret && !sa->a.borrow && own_holds_ptr(&sa->type);
+}
+
+/* does the condition of 'c ? a : b' follow (not of 'p ?: s', a value)? */
+static int own_peek_cond(void)
+{
+    int tk[OWN_SCAN_MAX], n, i, d = 0;
+    n = own_scan(tk, '?', ';');
+    for (i = 0; i < n; ++i)
+        if (tk[i] == '(' || tk[i] == '[' || tk[i] == '{')
+            ++d;
+        else if (tk[i] == ')' || tk[i] == ']' || tk[i] == '}')
+            --d;
+        else if (d == 0 && (tk[i] == ':' || tk[i] == ','))
+            return 0; /* the '?' is of a later expression */
+    return n > 0 && n + 1 < OWN_SCAN_MAX
+        && own_scan(tk, ';', ';') != n /* stopped at '?' */ && tk[n + 1] != ':';
 }
 
 /* null constant in tk[i..]: 'nullptr', '0', '(void *)' null constant,
@@ -6922,6 +6972,8 @@ static void own_restore(struct own_snap *sn)
                 continue;
             k = own_snapx(sn, &own_vars[i]);
             own_vars[i].st = k >= 0 ? sn->xst[k] : OWN_UNTR;
+            if (k >= 0) /* 'if (c) q = p; else return;' */
+                own_vars[i].grp = sn->xgrp[k], own_vars[i].dgrp = sn->xdgrp[k];
         }
 }
 
@@ -6936,6 +6988,15 @@ static int own_acc_st(struct own_var *o, struct own_snap *acc)
     return o->st;
 }
 
+/* join link 'b' of another path into '*a': one made before the statement
+   (at 'pos') holds if any path still has it ('if (c) q = a;': 'q' may be
+   'p'), but not if all paths replaced it ('... else q = b;') */
+static void own_join_link(int *a, int *apos, int b, int bpos, int pos)
+{
+    if (*a != b && (!*a || *apos > pos))
+        *a = bpos > pos ? 0 : b, *apos = bpos;
+}
+
 /* join the current state (if reachable) into accumulator 'acc' */
 static void own_acc(struct own_snap *acc, int live)
 {
@@ -6943,13 +7004,20 @@ static void own_acc(struct own_snap *acc, int live)
     if (!live)
         return;
     for (i = 0; i < acc->n && i < own_n; ++i) {
-        int st = own_acc_st(&own_vars[i], acc);
+        struct own_var *o = &own_vars[i];
+        int st = own_acc_st(o, acc);
         if (acc->live) {
             acc->st[i] = own_join(acc->st[i], st);
-            acc->of[i] |= own_vars[i].of; /* borrowed on any path */
+            acc->of[i] |= o->of; /* borrowed on any path */
+            own_join_link(&acc->grp[i], &acc->grp_pos[i], o->grp, o->grp_pos, acc->pos);
+            own_join_link(&acc->dgrp[i], &acc->dpos[i], o->dgrp, o->dpos, acc->pos);
+            if (!acc->did[i] || (o->did && o->did < acc->did[i]))
+                acc->did[i] = o->did; /* the older id */
         } else {
             acc->st[i] = st;
-            acc->of[i] = own_vars[i].of;
+            acc->of[i] = o->of;
+            acc->grp[i] = o->grp, acc->grp_pos[i] = o->grp_pos;
+            acc->did[i] = o->did, acc->dgrp[i] = o->dgrp, acc->dpos[i] = o->dpos;
         }
     }
     /* plain pointers first tracked inside the statement: by symbol */
@@ -6969,13 +7037,21 @@ static void own_acc(struct own_snap *acc, int live)
                 acc->xs[k] = o->sym;
                 acc->xoff[k] = o->isub ? o->off : -1;
                 acc->xst[k] = acc->live ? own_join(OWN_UNTR, ost) : ost;
-            } else
+                acc->xgrp[k] = acc->live ? 0 : o->grp;
+                acc->xdgrp[k] = acc->live ? 0 : o->dgrp;
+            } else {
                 acc->xst[k] = own_join(acc->xst[k], ost);
+                if (acc->xgrp[k] != o->grp)
+                    acc->xgrp[k] = 0;
+                if (acc->xdgrp[k] != o->dgrp)
+                    acc->xdgrp[k] = 0;
+            }
             seen |= 1u << k;
         }
         for (k = 0; k < acc->nx; ++k)
             if (!(seen >> k & 1)) /* not tracked on this path */
-                acc->xst[k] = own_join(acc->xst[k], OWN_UNTR);
+                acc->xst[k] = own_join(acc->xst[k], OWN_UNTR),
+                acc->xgrp[k] = acc->xdgrp[k] = 0;
     }
     acc->live = 1;
 }
@@ -8722,7 +8798,7 @@ ST_FUNC void indir(void)
 {
     own_res_lost(); /* '*malloc(n)', 'strdup(s)->x' */
     own_drv_norm();
-    if (own_drv.v && own_drv.sv == vtop)
+    if (own_drv.v && own_drv.sv == vtop && !own_drv.ind)
         own_drv.ind = 1; /* '&strchr(p, c)[1]' may follow */
     else if (own_drv.v && own_drv.sv >= vtop)
         own_drv.v = NULL;
@@ -9872,7 +9948,7 @@ special_math_val:
             Sym *callee;
             TokenString *p, *p2;
             struct own_call ocall;
-            int noret, own_drv_al;
+            int noret, own_drv_al, out0 = own_out;
             struct own_var *own_drv_src;
 
             /* function call  */
@@ -9976,7 +10052,9 @@ special_math_val:
                         own_res_call = 0;
                         own_argv = mv && mv->impl ? mv : NULL;
                         own_drv_push(); /* followed again after the call */
+                        own_out = own_arg_out(sa, noret, nb_args == 0 && own_drv_al >= 0);
                         expr_eq();
+                        own_out = out0;
                         own_lending = NULL, own_noesc = NULL, own_argv = NULL;
                         if (nb_args == 0 && own_drv_al >= 0 && !own_drv_src
                             && (own_drv_src = own_drv_top()) && !own_drv.alias)
@@ -10031,7 +10109,9 @@ special_math_val:
                         own_res_call = 0;
                         own_argv = mv && mv->impl ? mv : NULL;
                         own_drv_push(); /* followed again after the call */
+                        own_out = own_arg_out(sa, noret, nb_args == 0 && own_drv_al >= 0);
                         expr_eq();
+                        own_out = out0;
                         own_lending = NULL, own_noesc = NULL, own_argv = NULL;
                         if (nb_args == 0 && own_drv_al >= 0 && !own_drv_src
                             && (own_drv_src = own_drv_top()) && !own_drv.alias)
@@ -10369,10 +10449,14 @@ static int is_cond_bool(SValue *sv)
 static void expr_cond(void)
 {
     int tt, u, r1, r2, rc, t1, t2, islv, c, g;
+    int out0 = own_out;
     SValue sv;
     CType type;
 
+    if (out0 && own_n && !nocode_wanted && own_peek_cond())
+        own_out = 0; /* 'return q == end ? a : b;' only tests 'q' */
     expr_lor();
+    own_out = out0;
     if (tok == '?') {
         next();
         /* the condition is only tested, but 'strchr(p, c) ?: s' is a
@@ -11021,24 +11105,27 @@ static void gexpr_decl(void)
     }
 }
 
-/* run a loop body with ownership tracking */
+/* run a loop body with ownership tracking ('s0', 'acc', 'cont' of block()) */
 /* 'nv', 'neg': null test of the loop condition (see own_peek_null) */
 #define OWN_LOOP(body, nv, neg) do { \
-        struct own_snap pre_, acc_, cont_, *brk_ = own_brk, *cont0_ = own_cont; \
+        struct own_snap *brk_ = own_brk, *cont0_ = own_cont; \
         int live_; \
-        own_save(&pre_), own_acc_init(&acc_), own_acc_init(&cont_); \
-        own_brk = &acc_, own_cont = &cont_; \
+        own_save(&s0), own_acc_init(&acc), own_acc_init(&cont); \
+        own_brk = &acc, own_cont = &cont; \
         if (neg) \
             own_narrow(nv); /* while (!p): p is null in the body */ \
         body; \
         live_ = !nocode_wanted, own_brk = brk_, own_cont = cont0_; \
-        own_loop_end(&pre_, &acc_, &cont_, live_, (neg) ? NULL : (nv)); \
+        own_loop_end(&s0, &acc, &cont, live_, (neg) ? NULL : (nv)); \
     } while (0)
 
 static void block(int flags)
 {
     int a, b, c, d, e, t;
     struct scope o;
+    /* large: only once, as 'tcc -b' gives each scope its own stack slots
+       and block() is recursive */
+    struct own_snap s0, acc, cont;
     Sym *s;
 
 again:
@@ -11047,8 +11134,7 @@ again:
     /* a statement in a statement expression: the values of the
        expression around it stay ('strchr(p, c) + ({ ... })') */
     own_drv_push();
-    while (own_ndrv_out && own_drv_out[own_ndrv_out - 1].sv > vtop)
-        --own_ndrv_out;
+    own_drv_trim(vtop + 1);
     while (tok == '[' && parse_c23_attribute(NULL))
         ; /* C23 attribute declaration/statement */
     t = tok;
@@ -11062,7 +11148,6 @@ again:
         tcc_tcov_check_line (tcc_state, 0), tcc_tcov_block_begin (tcc_state);
 
     if (t == TOK_IF) {
-        struct own_snap s0, acc;
         struct own_var *nv;
         int neg, live0 = !nocode_wanted;
         new_scope_s(&o);
@@ -11152,14 +11237,17 @@ again:
 
     } else if (t == TOK_RETURN) {
         struct own_var *mv = NULL;
+        int out0;
         b = (func_vt.t & VT_BTYPE) != VT_VOID;
         if (tok != ';') {
             mv = own_peek(0);
             if (mv)
                 own_kids_check(mv, 0);
-            own_in_return = 1;
+            /* 'return q + 1;' hands 'q' on, 'return q == end;' does not */
+            out0 = own_out;
+            own_out = own_holds_ptr(&func_vt);
             gexpr();
-            own_in_return = 0;
+            own_out = out0;
             own_drv_escape(); /* 'return strchr(p, c);' hands 'p' on */
             own_return(mv);
             own_res_call = 0; /* 'return malloc(n);' hands it on */
@@ -11294,7 +11382,7 @@ again:
         sw->sv = *vtop--; /* save switch value */
         a = 0;
         {
-            struct own_snap s0, acc, *brk0 = own_brk, *sw0 = own_sw;
+            struct own_snap *brk0 = own_brk, *sw0 = own_sw;
             own_save(&s0), own_acc_init(&acc);
             own_brk = &acc, own_sw = &s0;
         b = gjmp(0); /* jump to first case */
@@ -12818,7 +12906,7 @@ static void gen_function(Sym *sym)
     }
     tcc_debug_prolog_epilog(tcc_state, 0);
     func_vla_arg(sym);
-    own_n = 0, own_brk = own_sw = own_cont = NULL, own_pending = NULL, own_cur_call = NULL;
+    own_n = 0, own_brk = own_sw = own_cont = NULL, own_pending = NULL, own_cur_call = NULL, own_out = 0;
     own_rcall.v = NULL;
     own_nconflicts = own_nloops = own_cond = 0;
     own_sdot.sym = own_spending.sym = own_slast.sym = NULL, own_si.ref = NULL;
