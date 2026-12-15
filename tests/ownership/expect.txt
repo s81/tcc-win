@@ -105,6 +105,8 @@ err_plain_derived_branch.c use of pointer 'e' after the memory it points into wa
 err_plain_derived_branch2.c use of pointer 'e' after the memory it points into was released
 err_plain_derived_branch3.c use of pointer 'e' after the memory it points into was released
 err_plain_alias_branch_newval.c use of pointer 'q' after it was released
+err_plain_store_cast_freed.c use of pointer 'p' after it was released
+err_plain_derived_store_incr.c use of pointer 'q' after the memory it points into was released
 err_plain_derived_member_arr.c use of pointer 'q' after the memory it points into was released
 err_plain_derived_return_cmp.c pointer 'p' still owns a resource at 'return' (leak)
 err_plain_derived_loop_newval.c use of pointer 'e' after the memory it points into was released

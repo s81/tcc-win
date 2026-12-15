@@ -6008,6 +6008,27 @@ static int own_peek_cond(void)
         && own_scan(tk, ';', ';') != n /* stopped at '?' */ && tk[n + 1] != ':';
 }
 
+/* the operand of a cast or '++' follows: is it 'p', 's.f', 'v[1]' ... and
+   then '='?  That writes through it ('*(int *)p = 1', '*++p = c') */
+static int own_peek_store(void)
+{
+    int tk[OWN_SCAN_MAX], n, i = 1, d;
+    if (!own_n || nocode_wanted || tok < TOK_UIDENT)
+        return 0;
+    n = own_scan(tk, '=', ';');
+    while (i < n)
+        if (tk[i] == '.' || tk[i] == TOK_ARROW)
+            i += 2;
+        else if (tk[i] == '[') {
+            d = 0;
+            do
+                d += tk[i] == '[' ? 1 : tk[i] == ']' ? -1 : 0;
+            while (++i < n && d);
+        } else
+            return 0;
+    return i == n && own_scan(tk, ';', ';') != n; /* stopped at '=' */
+}
+
 /* null constant in tk[i..]: 'nullptr', '0', '(void *)' null constant,
    '(' null constant ')'.  Returns the index after it, or -1. */
 static int own_m_null(const int *tk, int i, int n)
@@ -9313,7 +9334,9 @@ ST_FUNC void unary(void)
                 vpush(&type);
                 return;
             } else {
+                own_addrof = own_peek_store() ? 2 : 0;
                 unary();
+                own_addrof = 0;
                 gen_cast(&type);
             }
         } else if (tok == '{') {
@@ -9698,7 +9721,9 @@ ST_FUNC void unary(void)
     case TOK_DEC:
         t = tok;
         next();
+        own_addrof = own_peek_store() ? 2 : 0;
         unary();
+        own_addrof = 0;
         inc(0, t);
         break;
     case '-':
