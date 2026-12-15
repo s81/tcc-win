@@ -975,7 +975,7 @@ static void own_drv_norm(void)
             if (own_drv_out[i].sv > own_drv_out[k].sv)
                 k = i;
         own_drv = own_drv_out[k];
-        own_drv_out[k] = own_drv_out[--own_ndrv_out];
+        own_drv_trim(own_drv.sv);
     }
 }
 
@@ -6954,6 +6954,15 @@ static int own_acc_st(struct own_var *o, struct own_snap *acc)
     return o->st;
 }
 
+/* join link 'b' of another path into '*a': one made before the statement
+   (at 'pos') holds if any path still has it ('if (c) q = a;': 'q' may be
+   'p'), but not if all paths replaced it ('... else q = b;') */
+static void own_join_link(int *a, int *apos, int b, int bpos, int pos)
+{
+    if (*a != b && (!*a || *apos > pos))
+        *a = bpos > pos ? 0 : b, *apos = bpos;
+}
+
 /* join the current state (if reachable) into accumulator 'acc' */
 static void own_acc(struct own_snap *acc, int live)
 {
@@ -6966,14 +6975,10 @@ static void own_acc(struct own_snap *acc, int live)
         if (acc->live) {
             acc->st[i] = own_join(acc->st[i], st);
             acc->of[i] |= o->of; /* borrowed on any path */
-            /* links: those of all paths; one that differs ends
-               ('if (c) q = a; else q = b;': no longer an alias of 'p') */
-            if (acc->grp[i] != o->grp)
-                acc->grp[i] = 0;
-            if (acc->did[i] != o->did)
-                acc->did[i] = 0;
-            if (acc->dgrp[i] != o->dgrp)
-                acc->dgrp[i] = 0;
+            own_join_link(&acc->grp[i], &acc->grp_pos[i], o->grp, o->grp_pos, acc->pos);
+            own_join_link(&acc->dgrp[i], &acc->dpos[i], o->dgrp, o->dpos, acc->pos);
+            if (!acc->did[i] || (o->did && o->did < acc->did[i]))
+                acc->did[i] = o->did; /* the older id */
         } else {
             acc->st[i] = st;
             acc->of[i] = o->of;
@@ -11185,12 +11190,9 @@ again:
             mv = own_peek(0);
             if (mv)
                 own_kids_check(mv, 0);
-            {
-                struct own_var *r0 = own_retv; /* 'return ({ ... return q; ... });' */
-                own_retv = mv;
-                gexpr();
-                own_retv = r0;
-            }
+            own_retv = mv;
+            gexpr();
+            own_retv = NULL;
             own_drv_escape(); /* 'return strchr(p, c);' hands 'p' on */
             own_return(mv);
             own_res_call = 0; /* 'return malloc(n);' hands it on */
