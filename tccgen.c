@@ -4561,7 +4561,7 @@ struct own_snap {
     Sym *xs[OWN_SNAPX];
     int xoff[OWN_SNAPX]; /* 'off' of members (isub), else -1 */
     unsigned char xst[OWN_SNAPX];
-    int xgrp[OWN_SNAPX]; /* alias group, if the same on all paths */
+    int xgrp[OWN_SNAPX], xdgrp[OWN_SNAPX]; /* links, if the same on all paths */
 };
 /* the borrows that are passed to the function call being parsed */
 struct own_call {
@@ -5955,6 +5955,22 @@ static int own_scan(int *tk, int end1, int end2)
     return r;
 }
 
+/* does the condition of 'c ? a : b' follow (not of 'p ?: s', a value)? */
+static int own_peek_cond(void)
+{
+    int tk[OWN_SCAN_MAX], n, i, d = 0;
+    n = own_scan(tk, '?', ';');
+    for (i = 0; i < n; ++i)
+        if (tk[i] == '(' || tk[i] == '[' || tk[i] == '{')
+            ++d;
+        else if (tk[i] == ')' || tk[i] == ']' || tk[i] == '}')
+            --d;
+        else if (d == 0 && (tk[i] == ':' || tk[i] == ','))
+            return 0; /* the '?' is of a later expression */
+    return n > 0 && n + 1 < OWN_SCAN_MAX
+        && own_scan(tk, ';', ';') != n /* stopped at '?' */ && tk[n + 1] != ':';
+}
+
 /* null constant in tk[i..]: 'nullptr', '0', '(void *)' null constant,
    '(' null constant ')'.  Returns the index after it, or -1. */
 static int own_m_null(const int *tk, int i, int n)
@@ -6942,7 +6958,7 @@ static void own_restore(struct own_snap *sn)
             k = own_snapx(sn, &own_vars[i]);
             own_vars[i].st = k >= 0 ? sn->xst[k] : OWN_UNTR;
             if (k >= 0) /* 'if (c) q = p; else return;' */
-                own_vars[i].grp = sn->xgrp[k];
+                own_vars[i].grp = sn->xgrp[k], own_vars[i].dgrp = sn->xdgrp[k];
         }
 }
 
@@ -7007,16 +7023,20 @@ static void own_acc(struct own_snap *acc, int live)
                 acc->xoff[k] = o->isub ? o->off : -1;
                 acc->xst[k] = acc->live ? own_join(OWN_UNTR, ost) : ost;
                 acc->xgrp[k] = acc->live ? 0 : o->grp;
+                acc->xdgrp[k] = acc->live ? 0 : o->dgrp;
             } else {
                 acc->xst[k] = own_join(acc->xst[k], ost);
                 if (acc->xgrp[k] != o->grp)
                     acc->xgrp[k] = 0;
+                if (acc->xdgrp[k] != o->dgrp)
+                    acc->xdgrp[k] = 0;
             }
             seen |= 1u << k;
         }
         for (k = 0; k < acc->nx; ++k)
             if (!(seen >> k & 1)) /* not tracked on this path */
-                acc->xst[k] = own_join(acc->xst[k], OWN_UNTR), acc->xgrp[k] = 0;
+                acc->xst[k] = own_join(acc->xst[k], OWN_UNTR),
+                acc->xgrp[k] = acc->xdgrp[k] = 0;
     }
     acc->live = 1;
 }
@@ -10410,10 +10430,14 @@ static int is_cond_bool(SValue *sv)
 static void expr_cond(void)
 {
     int tt, u, r1, r2, rc, t1, t2, islv, c, g;
+    int ret0 = own_in_return;
     SValue sv;
     CType type;
 
+    if (ret0 && own_n && !nocode_wanted && own_peek_cond())
+        own_in_return = 0; /* 'return q == end ? a : b;' only tests 'q' */
     expr_lor();
+    own_in_return = ret0;
     if (tok == '?') {
         next();
         /* the condition is only tested, but 'strchr(p, c) ?: s' is a
@@ -11062,24 +11086,27 @@ static void gexpr_decl(void)
     }
 }
 
-/* run a loop body with ownership tracking */
+/* run a loop body with ownership tracking ('s0', 'acc', 'cont' of block()) */
 /* 'nv', 'neg': null test of the loop condition (see own_peek_null) */
 #define OWN_LOOP(body, nv, neg) do { \
-        struct own_snap pre_, acc_, cont_, *brk_ = own_brk, *cont0_ = own_cont; \
+        struct own_snap *brk_ = own_brk, *cont0_ = own_cont; \
         int live_; \
-        own_save(&pre_), own_acc_init(&acc_), own_acc_init(&cont_); \
-        own_brk = &acc_, own_cont = &cont_; \
+        own_save(&s0), own_acc_init(&acc), own_acc_init(&cont); \
+        own_brk = &acc, own_cont = &cont; \
         if (neg) \
             own_narrow(nv); /* while (!p): p is null in the body */ \
         body; \
         live_ = !nocode_wanted, own_brk = brk_, own_cont = cont0_; \
-        own_loop_end(&pre_, &acc_, &cont_, live_, (neg) ? NULL : (nv)); \
+        own_loop_end(&s0, &acc, &cont, live_, (neg) ? NULL : (nv)); \
     } while (0)
 
 static void block(int flags)
 {
     int a, b, c, d, e, t;
     struct scope o;
+    /* large: only once, as 'tcc -b' gives each scope its own stack slots
+       and block() is recursive */
+    struct own_snap s0, acc, cont;
     Sym *s;
 
 again:
@@ -11102,7 +11129,6 @@ again:
         tcc_tcov_check_line (tcc_state, 0), tcc_tcov_block_begin (tcc_state);
 
     if (t == TOK_IF) {
-        struct own_snap s0, acc;
         struct own_var *nv;
         int neg, live0 = !nocode_wanted;
         new_scope_s(&o);
@@ -11338,7 +11364,7 @@ again:
         sw->sv = *vtop--; /* save switch value */
         a = 0;
         {
-            struct own_snap s0, acc, *brk0 = own_brk, *sw0 = own_sw;
+            struct own_snap *brk0 = own_brk, *sw0 = own_sw;
             own_save(&s0), own_acc_init(&acc);
             own_brk = &acc, own_sw = &s0;
         b = gjmp(0); /* jump to first case */

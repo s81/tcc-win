@@ -13,6 +13,13 @@ static char *ret_cond(int c)
     char *q = p + 1;
     return c ? q : p;
 }
+static char *ret_chain(int c, int d)
+{
+    char *p = strdup("abc");
+    char *q = p + 1;
+    return c ? q : d ? q + 1 : (q);
+}
+static char *ret_elvis(void) { char *p = strdup("abc"); char *q = p + 1; return q ?: 0; }
 static struct S ret_struct(void)
 {
     char *p = strdup("abc");
@@ -47,6 +54,10 @@ int main(void)
     free(s - 1);
     s = ret_cond(0);
     free(s);
+    s = ret_chain(0, 1);
+    free(s - 2);
+    s = ret_elvis();
+    free(s - 1);
     s = ret_struct().f;
     free(s - 1);
     s = ret_nested(0);
