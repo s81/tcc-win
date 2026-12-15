@@ -4578,7 +4578,7 @@ static int own_addrof; /* 1: the next name follows a "&", 2: a "*" */
 /* owner whose use does not create an alias (null test, [[borrow]] argument) */
 static struct own_var *own_noesc;
 static struct own_var *own_argv; /* plain pointer passed as an argument */
-static int own_out; /* parsing a returned or passed on value that may hold a pointer */
+static int own_out; /* parsing a value that leaves and may hold a pointer */
 static struct own_var *own_pending; /* variable that is about to be assigned */
 static struct own_snap *own_brk, *own_sw;
 static struct own_snap *own_cont; /* states at 'continue' of the loop */
@@ -5565,6 +5565,7 @@ static void own_alias(struct own_var *dst, struct own_var *src)
     if (!src->grp)
         src->grp = ++own_grp_ids, src->grp_pos = tok_count;
     dst->grp = src->grp, dst->grp_pos = tok_count;
+    dst->dgrp = src->dgrp, dst->dpos = tok_count; /* 'r = q;' of 'q = p + 1' */
     dst->st = src->st, dst->own_line = src->own_line;
     dst->move_line = src->move_line;
 }
@@ -5577,32 +5578,39 @@ static struct own_var *own_drv_top(void)
         && !nocode_wanted ? own_drv.v : NULL;
 }
 
+/* 'o', its aliases and all that they point into ('q = p + 1; r = q + 1;':
+   'p' and 'q' for 'r'), as a mask; released ones are left out */
+static own_mask own_bases(struct own_var *o)
+{
+    own_mask m = 0, add = 1ULL << (o - own_vars);
+    int i, j;
+    while (add & ~m) {
+        m |= add;
+        for (i = 0; i < own_n; ++i) {
+            struct own_var *a = &own_vars[i];
+            if (!(m >> i & 1) || a->st == OWN_MOVED)
+                continue;
+            for (j = 0; j < own_n; ++j)
+                if ((a->grp && own_vars[j].grp == a->grp)
+                    || (a->dgrp && own_vars[j].did == a->dgrp))
+                    add |= 1ULL << j;
+        }
+    }
+    return m;
+}
+
 /* ... and is handed on where it is not followed (returned, passed to a
    function that may keep it, stored in an untracked place): it may keep
    'p' alive, so 'p' is not tracked any more */
 static void own_hand_on(struct own_var *o)
 {
-    int i, j, d = 0;
-    unsigned char seen[OWN_MAX];
-    struct own_var *w[OWN_MAX];
+    own_mask m;
+    int i;
     if (!o || nocode_wanted)
         return;
-    memset(seen, 0, sizeof seen);
-    w[d++] = o, seen[o - own_vars] = 1;
-    while (d) {
-        o = w[--d];
-        if (o->st == OWN_MOVED)
-            continue;
-        own_grp_set(o, OWN_UNTR);
-        /* 'q = p + 1; keep(strchr(q, c));': the memory of 'p' too, through
-           any number of derived pointers and of their aliases */
-        for (i = 0; i < own_n; ++i)
-            if (own_vars[i].dgrp && (&own_vars[i] == o
-                || (o->grp && own_vars[i].grp == o->grp)))
-                for (j = 0; j < own_n; ++j)
-                    if (own_vars[j].did == own_vars[i].dgrp && !seen[j])
-                        w[d++] = &own_vars[j], seen[j] = 1;
-    }
+    for (m = own_bases(o), i = 0; i < own_n; ++i)
+        if ((m >> i & 1) && own_vars[i].st != OWN_MOVED)
+            own_vars[i].st = OWN_UNTR;
 }
 
 static void own_drv_escape(void)
@@ -5653,12 +5661,26 @@ static int own_grp_kept(struct own_var *o, int from, int sc)
     return 0;
 }
 
+/* what the derived pointers that live on (as above) point into: 'p' lives
+   on in 'gl = p + 1' */
+static own_mask own_kept(int from, int sc)
+{
+    own_mask m = 0;
+    int i;
+    for (i = 0; i < own_n; ++i)
+        if (own_vars[i].dgrp && (i < from || own_vars[i].glob
+            || own_vars[i].sym->sym_scope < sc))
+            m |= own_bases(&own_vars[i]);
+    return m;
+}
+
 /* 'o = expr' has been parsed: the old value of owner 'o' is lost unless the
    right hand side moved it */
 static void own_check_overwrite(struct own_var *o)
 {
-    if (o->grp && own_grp_kept(o, own_n, 0x7fff))
-        return; /* an alias keeps the resource */
+    if ((o->grp && own_grp_kept(o, own_n, 0x7fff))
+        || (own_kept(0, 0) >> (o - own_vars) & 1))
+        return; /* an alias or a global 'gl = p + 1' keeps the resource */
     if (o->kind == OWN_OWNER && ((o->st == OWN_OWNED
         /* a field of the caller's object that was not touched yet may
            be uninitialized (init functions) */
@@ -6378,6 +6400,8 @@ static void own_isub_escape(Sym *s, int off, int size, int assign)
         if (o->isub && !o->gone && o->sym == s && o->off >= off && o->off < off + size) {
             if (assign)
                 own_check_overwrite(o);
+            else
+                own_hand_on(o);
             own_grp_set(o, OWN_UNTR);
             o->gone = 1; /* like arrays of owners: not checked any more */
         }
@@ -6781,12 +6805,13 @@ static void own_arg(Sym *sa, struct own_var *mv)
 /* 'sc': plain pointers declared in scopes below it are not left */
 static void own_check_leaks(int from, const char *where, int sc)
 {
+    own_mask kept = own_kept(from, sc);
     int i;
     if (nocode_wanted)
         return;
     for (i = from; i < own_n; ++i) {
         int st = own_vars[i].st;
-        if (own_vars[i].lazy)
+        if (own_vars[i].lazy || (kept >> i & 1))
             continue; /* see own_kids_check() */
         if (own_vars[i].impl && (own_vars[i].sym->sym_scope < sc
             || own_vars[i].glob || (own_vars[i].cacq && st == OWN_MAYBE)))
@@ -10619,7 +10644,7 @@ static void expr_eq(void)
                 && vtop->type.t == vtop->sym->type.t
                 && vtop->type.ref == vtop->sym->type.ref ? vtop->sym : NULL;
             struct own_var *amv = NULL, *noesc0 = own_noesc, *dmv = NULL;
-            int dal = 0;
+            int dal = 0, out0 = own_out;
             mv = dst ? own_peek(0) : NULL;
             if (dst && !mv && dst->impl)
                 mv = own_peek_isub();
@@ -10644,7 +10669,11 @@ static void expr_eq(void)
             own_lending = dst && dst->kind != OWN_OWNER ? mv : NULL;
             if ((mv && mv->impl && dst->impl) || amv || dmv)
                 own_noesc = mv ? mv : amv ? amv : dmv; /* not an escape: an alias */
+            /* '*out = q;' hands 'q' on, not 'q = (q + 1);' */
+            if (!(dst && dst->dgrp) && own_holds_ptr(&vtop->type))
+                own_out = 1;
             expr_eq();
+            own_out = out0;
             own_lending = NULL, own_noesc = noesc0;
             if (own_res_call)
                 dmv = NULL;
@@ -12227,7 +12256,7 @@ static void decl_initializer(init_params *p, CType *type, unsigned long c, int f
                it for compatibility below */
             || (type->t & VT_BTYPE) == VT_STRUCT)
         ) {
-        int ncw_prev = nocode_wanted, own_o = -1, own_sv = 0;
+        int ncw_prev = nocode_wanted, own_o = -1, own_sv = 0, out0;
         struct own_var *mv = NULL;
         struct own_path osrc;
         if ((flags & DIF_SIZE_ONLY) && !p->sec)
@@ -12251,7 +12280,10 @@ static void decl_initializer(init_params *p, CType *type, unsigned long c, int f
                 }
             }
         }
+        out0 = own_out;
+        own_out = own_holds_ptr(type);
 	parse_init_elem(!p->sec ? EXPR_ANY : EXPR_CONST);
+        own_out = out0;
         if (own_o >= 0 && !nocode_wanted) {
             if (own_sv) {
                 /* a struct member initialized from a struct value */
