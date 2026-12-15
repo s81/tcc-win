@@ -274,8 +274,8 @@ array members, not `&p[i][j]` of a `char **p`) or by the result of
 `wcs`/`wmem` forms) with `p` as the first argument, also `+ n` or `- n` of
 it, owns nothing: it is never a leak and cannot release the memory, but it
 is invalid once `p` (or an alias of it) is released. Pointers derived from
-it are invalid then too. A derived pointer that is returned or passed to a
-function that may keep it hands `p` on. When `p` gets a new value, the pointers derived
+it are invalid then too. A derived pointer that is returned, passed to a
+function that may keep it or stored where it lives on (`*out = q`) hands `p` on. When `p` gets a new value, the pointers derived
 from its old value point into the memory of its old aliases. A result of
 these functions that is returned, passed to another function or stored in
 an untracked place hands `p` on; one that is only tested
