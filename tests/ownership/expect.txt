@@ -108,3 +108,4 @@ err_plain_alias_branch_newval.c use of pointer 'q' after it was released
 err_plain_derived_member_arr.c use of pointer 'q' after the memory it points into was released
 err_plain_derived_return_cmp.c pointer 'p' still owns a resource at 'return' (leak)
 err_plain_derived_loop_newval.c use of pointer 'e' after the memory it points into was released
+err_plain_alias_branch_return.c use of pointer 'p' after it was released

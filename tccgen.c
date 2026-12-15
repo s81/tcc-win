@@ -4561,6 +4561,7 @@ struct own_snap {
     Sym *xs[OWN_SNAPX];
     int xoff[OWN_SNAPX]; /* 'off' of members (isub), else -1 */
     unsigned char xst[OWN_SNAPX];
+    int xgrp[OWN_SNAPX]; /* alias group, if the same on all paths */
 };
 /* the borrows that are passed to the function call being parsed */
 struct own_call {
@@ -4577,7 +4578,7 @@ static int own_addrof; /* 1: the next name follows a "&", 2: a "*" */
 /* owner whose use does not create an alias (null test, [[borrow]] argument) */
 static struct own_var *own_noesc;
 static struct own_var *own_argv; /* plain pointer passed as an argument */
-static struct own_var *own_retv; /* the value of 'return' is this pointer */
+static int own_in_return; /* parsing a 'return' value that may hold a pointer */
 static struct own_var *own_pending; /* variable that is about to be assigned */
 static struct own_snap *own_brk, *own_sw;
 static struct own_snap *own_cont; /* states at 'continue' of the loop */
@@ -5715,7 +5716,7 @@ static void own_use_o(struct own_var *o, int addrof)
                which then owns the resource: not checked any more.  One
                that is returned or passed on ('q = p + 1; return q;') keeps
                the memory it points into too */
-            if (o->dgrp && (o == own_argv || o == own_retv))
+            if (o->dgrp && (o == own_argv || own_in_return))
                 own_hand_on(o);
             else
                 own_grp_set(o, OWN_UNTR);
@@ -6940,6 +6941,8 @@ static void own_restore(struct own_snap *sn)
                 continue;
             k = own_snapx(sn, &own_vars[i]);
             own_vars[i].st = k >= 0 ? sn->xst[k] : OWN_UNTR;
+            if (k >= 0) /* 'if (c) q = p; else return;' */
+                own_vars[i].grp = sn->xgrp[k];
         }
 }
 
@@ -7003,13 +7006,17 @@ static void own_acc(struct own_snap *acc, int live)
                 acc->xs[k] = o->sym;
                 acc->xoff[k] = o->isub ? o->off : -1;
                 acc->xst[k] = acc->live ? own_join(OWN_UNTR, ost) : ost;
-            } else
+                acc->xgrp[k] = acc->live ? 0 : o->grp;
+            } else {
                 acc->xst[k] = own_join(acc->xst[k], ost);
+                if (acc->xgrp[k] != o->grp)
+                    acc->xgrp[k] = 0;
+            }
             seen |= 1u << k;
         }
         for (k = 0; k < acc->nx; ++k)
             if (!(seen >> k & 1)) /* not tracked on this path */
-                acc->xst[k] = own_join(acc->xst[k], OWN_UNTR);
+                acc->xst[k] = own_join(acc->xst[k], OWN_UNTR), acc->xgrp[k] = 0;
     }
     acc->live = 1;
 }
@@ -11185,14 +11192,18 @@ again:
 
     } else if (t == TOK_RETURN) {
         struct own_var *mv = NULL;
+        int ret0;
         b = (func_vt.t & VT_BTYPE) != VT_VOID;
         if (tok != ';') {
             mv = own_peek(0);
             if (mv)
                 own_kids_check(mv, 0);
-            own_retv = mv;
+            /* 'return q + 1;' hands 'q' on, 'return q == end;' does not */
+            ret0 = own_in_return;
+            own_in_return = (func_vt.t & VT_BTYPE) == VT_PTR
+                || (func_vt.t & VT_BTYPE) == VT_STRUCT;
             gexpr();
-            own_retv = NULL;
+            own_in_return = ret0;
             own_drv_escape(); /* 'return strchr(p, c);' hands 'p' on */
             own_return(mv);
             own_res_call = 0; /* 'return malloc(n);' hands it on */
@@ -12851,7 +12862,7 @@ static void gen_function(Sym *sym)
     }
     tcc_debug_prolog_epilog(tcc_state, 0);
     func_vla_arg(sym);
-    own_n = 0, own_brk = own_sw = own_cont = NULL, own_pending = NULL, own_cur_call = NULL;
+    own_n = 0, own_brk = own_sw = own_cont = NULL, own_pending = NULL, own_cur_call = NULL, own_in_return = 0;
     own_rcall.v = NULL;
     own_nconflicts = own_nloops = own_cond = 0;
     own_sdot.sym = own_spending.sym = own_slast.sym = NULL, own_si.ref = NULL;
