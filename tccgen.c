@@ -930,9 +930,13 @@ static void vsetc(CType *type, int r, CValue *vc)
    the plain pointer 'v', see own_derive_peek().  It holds while that
    value is on the value stack at 'sv' ('strchr(p, c) + 1' keeps it, a
    test or another operator ends it): see own_drv_top().  'ind': it was
-   dereferenced ('strchr(p, c)[1]'): '&' makes it a pointer into 'p' again */
-static struct own_drv { struct own_var *v; int alias, ind; SValue *sv; } own_drv, own_drv_stored;
+   dereferenced ('strchr(p, c)[1]'): '&' makes it a pointer into 'p' again.
+   'weak': it may point elsewhere ('c ? strchr(p, d) : s').  A pointer 'q'
+   derived from 'p' is such a value too (alias), see own_mark_set() */
+static struct own_drv { struct own_var *v; int alias, ind, weak; SValue *sv; } own_drv, own_drv_stored;
 static int own_drv_keep; /* the store is followed by the caller (decl) */
+static struct own_drv own_drv_take(void);
+static void own_drv_put(struct own_drv d);
 /* such values lower on the value stack, while 'own_drv' is one above them
    ('strchr(p, c) + (strchr(q, d) - q)'), oldest first */
 #define OWN_DRV_OUT 8
@@ -4353,6 +4357,7 @@ ST_FUNC void vstore(void)
 /* post defines POST/PRE add. c is the token ++ or -- */
 ST_FUNC void inc(int post, int c)
 {
+    struct own_drv d = own_drv_take(); /* 'q++' points where 'q' does */
     test_lvalue();
     vdup(); /* save lvalue */
     if (post) {
@@ -4366,6 +4371,7 @@ ST_FUNC void inc(int post, int c)
     vstore(); /* store value */
     if (post)
         vpop(); /* if post op, return saved value */
+    own_drv_put(d);
 }
 
 ST_FUNC CString* parse_mult_str (const char *msg)
@@ -4499,7 +4505,12 @@ struct own_var {
                       one resource: releasing one releases all */
     int grp_pos;   /* tok_count where it joined the group */
     int did;       /* id of the pointers derived from it ('q = p + 1') */
-    int dgrp;      /* derived: 'did' of the pointer it points into */
+    int dgrp;      /* derived: 'did' of the pointer it points into, negative
+                      if it may point elsewhere ('c ? p + 1 : s') */
+    int hdid;      /* 'dgrp' of memory that only this pointer still reaches:
+                      a leak if it is never handed on (own_hold) */
+    int hline;
+    char hname[64];
     int dpos;      /* tok_count where it was derived */
     unsigned char cacq; /* plain pointer tracked from a block nested in the
                            one that declares it: it is owned on some paths
@@ -4561,7 +4572,7 @@ struct own_snap {
     Sym *xs[OWN_SNAPX];
     int xoff[OWN_SNAPX]; /* 'off' of members (isub), else -1 */
     unsigned char xst[OWN_SNAPX];
-    int xgrp[OWN_SNAPX], xdgrp[OWN_SNAPX]; /* links, if the same on all paths */
+    int xgrp[OWN_SNAPX], xdgrp[OWN_SNAPX]; /* their links */
 };
 /* the borrows that are passed to the function call being parsed */
 struct own_call {
@@ -4578,7 +4589,8 @@ static int own_addrof; /* 1: the next name follows a "&", 2: a "*" */
 /* owner whose use does not create an alias (null test, [[borrow]] argument) */
 static struct own_var *own_noesc;
 static struct own_var *own_argv; /* plain pointer passed as an argument */
-static int own_out; /* parsing a value that leaves and may hold a pointer */
+static struct own_var *own_mark; /* the value being parsed is this derived pointer */
+static int own_star; /* the next operand is dereferenced: '*(int *)p' */
 static struct own_var *own_pending; /* variable that is about to be assigned */
 static struct own_snap *own_brk, *own_sw;
 static struct own_snap *own_cont; /* states at 'continue' of the loop */
@@ -5114,7 +5126,7 @@ static struct own_var *own_new(Sym *s, int kind, int st)
     o->rsym = NULL;
     o->impl = o->cacq = o->isub = o->glob = 0;
     o->grp = o->grp_pos = 0;
-    o->did = o->dgrp = o->dpos = 0;
+    o->did = o->dgrp = o->dpos = o->hdid = 0;
     return o;
 }
 
@@ -5384,7 +5396,7 @@ static void own_use(Sym *s)
     int addrof = own_addrof;
 
     own_pending = NULL, own_addrof = 0, own_spending.sym = NULL, own_sdot.sym = NULL;
-    own_sidx = NULL;
+    own_sidx = NULL, own_mark = NULL;
     if (!own_n || nocode_wanted)
         return;
     if (s->a.own_impl && own_psub_sym(s)) {
@@ -5549,13 +5561,13 @@ static void own_grp_set(struct own_var *o, int st)
 static int own_did_ids;
 /* 'dst = src + n', 'dst = strchr(src, c)': 'dst' points into the memory of
    'src', owns nothing, and is invalid once 'src' is released */
-static void own_derive(struct own_var *dst, struct own_var *src)
+static void own_derive(struct own_var *dst, struct own_var *src, int weak)
 {
     if (!src->did)
         src->did = ++own_did_ids;
     dst->grp = 0;
-    dst->dgrp = src->did, dst->dpos = tok_count;
-    dst->st = src->st == OWN_MOVED ? OWN_MOVED : OWN_UNTR;
+    dst->dgrp = weak ? -src->did : src->did, dst->dpos = tok_count;
+    dst->st = src->st == OWN_MOVED && !weak ? OWN_MOVED : OWN_UNTR;
     dst->move_line = src->move_line;
 }
 
@@ -5592,11 +5604,21 @@ static own_mask own_bases(struct own_var *o)
                 continue;
             for (j = 0; j < own_n; ++j)
                 if ((a->grp && own_vars[j].grp == a->grp)
-                    || (a->dgrp && own_vars[j].did == a->dgrp))
+                    || (a->dgrp && own_vars[j].did == abs(a->dgrp)))
                     add |= 1ULL << j;
         }
     }
     return m;
+}
+
+/* 'o' is handed on, and with it what only it still reached, see own_hold() */
+static void own_unhold(struct own_var *o)
+{
+    int i;
+    o->sym->a.own_used = 1;
+    for (i = 0; i < own_n; ++i)
+        if (own_vars[i].hdid && own_vars[i].hdid == abs(o->dgrp))
+            own_vars[i].hdid = 0;
 }
 
 /* ... and is handed on where it is not followed (returned, passed to a
@@ -5609,8 +5631,59 @@ static void own_hand_on(struct own_var *o)
     if (!o || nocode_wanted)
         return;
     for (m = own_bases(o), i = 0; i < own_n; ++i)
-        if ((m >> i & 1) && own_vars[i].st != OWN_MOVED)
-            own_vars[i].st = OWN_UNTR;
+        if (m >> i & 1) {
+            own_unhold(&own_vars[i]);
+            if (own_vars[i].st != OWN_MOVED)
+                own_vars[i].st = OWN_UNTR;
+        }
+}
+
+/* the value on top of the value stack, if it is followed, else v = NULL */
+static struct own_drv own_drv_take(void)
+{
+    struct own_drv d = own_drv;
+    d.v = own_drv_top();
+    if (d.v)
+        d = own_drv;
+    if (own_drv.v && own_drv.sv >= vtop)
+        own_drv.v = NULL;
+    return d;
+}
+
+/* ... and make 'd' the value that is on top now */
+static void own_drv_put(struct own_drv d)
+{
+    if (own_drv.v && own_drv.sv >= vtop)
+        own_drv.v = NULL;
+    own_drv_trim(vtop);
+    if (!d.v)
+        return;
+    own_drv_push();
+    own_drv = d, own_drv.sv = vtop;
+}
+
+/* 'c ? a : b' */
+static struct own_drv own_drv_join(struct own_drv a, struct own_drv b)
+{
+    if (a.v && b.v && a.v != b.v)
+        own_hand_on(b.v), b.v = NULL; /* only one is followed */
+    if (a.v && b.v) {
+        a.alias &= b.alias, a.weak |= b.weak;
+        return a;
+    }
+    if (!a.v)
+        a = b;
+    a.alias = 0, a.weak = 1;
+    return a;
+}
+
+/* the derived pointer that was just parsed is on top of the value stack */
+static void own_mark_set(void)
+{
+    struct own_drv d = { own_mark, 1, 0, 0 };
+    if (own_mark)
+        own_drv_put(d);
+    own_mark = NULL;
 }
 
 static void own_drv_escape(void)
@@ -5627,19 +5700,29 @@ static void own_drv_escape(void)
    old aliases ('old = p; e = p + 1; p = malloc(n);': 'e' into 'old') */
 static void own_newval(struct own_var *o)
 {
-    int i, j;
-    if (o->did && o->grp)
+    int i, to = 0;
+    if (!o->did)
+        ;
+    else if (o->grp) {
         for (i = 0; i < own_n; ++i) {
             struct own_var *m = &own_vars[i];
             if (m == o || m->grp != o->grp)
                 continue;
             if (!m->did)
                 m->did = o->did;
-            else
-                for (j = 0; j < own_n; ++j)
-                    if (own_vars[j].dgrp == o->did)
-                        own_vars[j].dgrp = m->did;
+            to = m->did;
             break;
+        }
+    }
+    if (o->did && !to)
+        to = o->dgrp; /* 'r = q + 1; q = s;': 'r' into what 'q' was into */
+    if (to && to != o->did)
+        for (i = 0; i < own_n; ++i) {
+            struct own_var *d = &own_vars[i];
+            if (abs(d->dgrp) == o->did)
+                d->dgrp = d->dgrp < 0 ? -abs(to) : to;
+            if (d->hdid == o->did)
+                d->hdid = abs(to);
         }
     o->grp = o->dgrp = o->did = 0;
 }
@@ -5661,17 +5744,60 @@ static int own_grp_kept(struct own_var *o, int from, int sc)
     return 0;
 }
 
-/* what the derived pointers that live on (as above) point into: 'p' lives
-   on in 'gl = p + 1' */
-static own_mask own_kept(int from, int sc)
+/* what the globals point into: 'p' lives on in 'gl = p + 1' */
+static own_mask own_kept(void)
 {
     own_mask m = 0;
     int i;
     for (i = 0; i < own_n; ++i)
-        if (own_vars[i].dgrp && (i < from || own_vars[i].glob
-            || own_vars[i].sym->sym_scope < sc))
+        if (own_vars[i].dgrp && own_vars[i].glob && !own_vars[i].gone)
             m |= own_bases(&own_vars[i]);
     return m;
+}
+
+/* 'p' is left while it owns its resource, but a pointer 'e' of an outer
+   block points into it ('e = p + 1'): returns 1, and notes that it is a
+   leak of 'p' if 'e' is not handed on until it is left itself.  In a loop
+   that may have been done before ('if (e) return e;'): not reported. */
+static int own_hold(struct own_var *p, int from, int sc)
+{
+    int i;
+    for (i = 0; i < own_n; ++i) {
+        struct own_var *e = &own_vars[i];
+        if (!e->dgrp || e->gone || e->glob || !(i < from || e->sym->sym_scope < sc)
+            || !(own_bases(e) >> (p - own_vars) & 1))
+            continue;
+        if (!e->hdid && !(own_nloops && e->sym->a.own_used)) {
+            e->hdid = abs(e->dgrp), e->hline = p->own_line;
+            pstrcpy(e->hname, sizeof e->hname, own_name(p));
+        }
+        return 1;
+    }
+    return 0;
+}
+
+/* 'e' is left: see own_hold() */
+static int own_hoisted(struct own_var *o);
+static void own_hold_end(struct own_var *e, int from)
+{
+    char at[48];
+    int i;
+    for (i = 0; i < own_n; ++i) {
+        struct own_var *o = &own_vars[i];
+        if (o == e || abs(o->dgrp) != e->hdid || o->gone)
+            continue;
+        if (o->glob)
+            return;
+        if (i < from || own_hoisted(o)) { /* held by 'o' from here on */
+            if (!o->hdid) {
+                o->hdid = e->hdid, o->hline = e->hline;
+                pstrcpy(o->hname, sizeof o->hname, e->hname);
+            }
+            return;
+        }
+    }
+    own_err(NULL, "pointer '%s' still owns a resource at end of scope (leak):"
+        " release or move it%s", e->hname, own_at(at, "acquired", e->hline));
 }
 
 /* 'o = expr' has been parsed: the old value of owner 'o' is lost unless the
@@ -5679,7 +5805,7 @@ static own_mask own_kept(int from, int sc)
 static void own_check_overwrite(struct own_var *o)
 {
     if ((o->grp && own_grp_kept(o, own_n, 0x7fff))
-        || (own_kept(0, 0) >> (o - own_vars) & 1))
+        || (own_kept() >> (o - own_vars) & 1))
         return; /* an alias or a global 'gl = p + 1' keeps the resource */
     if (o->kind == OWN_OWNER && ((o->st == OWN_OWNED
         /* a field of the caller's object that was not touched yet may
@@ -5738,10 +5864,13 @@ static void own_use_o(struct own_var *o, int addrof)
                which then owns the resource: not checked any more.  One
                that is returned or passed on ('q = p + 1; return q;') keeps
                the memory it points into too */
-            if (o->dgrp && (o == own_argv || own_out))
+            if (o->dgrp && addrof == 1)
                 own_hand_on(o);
+            else if (o->dgrp)
+                own_mark = o;
             else
-                own_grp_set(o, OWN_UNTR);
+                own_unhold(o);
+            own_grp_set(o, OWN_UNTR);
             return;
         }
         own_read(o);
@@ -5975,58 +6104,6 @@ static int own_scan(int *tk, int end1, int end2)
     begin_macro(ts, 1);
     next();
     return r;
-}
-
-static int own_holds_ptr(CType *type)
-{
-    int bt = type->t & VT_BTYPE;
-    return bt == VT_PTR || bt == VT_STRUCT;
-}
-
-/* 'own_out' for an argument: may the callee keep a pointer in it?  'drv':
-   its result points into this argument, so it goes where the result goes */
-static int own_arg_out(Sym *sa, int noret, int drv)
-{
-    if (drv || (!sa && !noret))
-        return own_out;
-    return !noret && !sa->a.borrow && own_holds_ptr(&sa->type);
-}
-
-/* does the condition of 'c ? a : b' follow (not of 'p ?: s', a value)? */
-static int own_peek_cond(void)
-{
-    int tk[OWN_SCAN_MAX], n, i, d = 0;
-    n = own_scan(tk, '?', ';');
-    for (i = 0; i < n; ++i)
-        if (tk[i] == '(' || tk[i] == '[' || tk[i] == '{')
-            ++d;
-        else if (tk[i] == ')' || tk[i] == ']' || tk[i] == '}')
-            --d;
-        else if (d == 0 && (tk[i] == ':' || tk[i] == ','))
-            return 0; /* the '?' is of a later expression */
-    return n > 0 && n + 1 < OWN_SCAN_MAX
-        && own_scan(tk, ';', ';') != n /* stopped at '?' */ && tk[n + 1] != ':';
-}
-
-/* the operand of a cast or '++' follows: is it 'p', 's.f', 'v[1]' ... and
-   then '='?  That writes through it ('*(int *)p = 1', '*++p = c') */
-static int own_peek_store(void)
-{
-    int tk[OWN_SCAN_MAX], n, i = 1, d;
-    if (!own_n || nocode_wanted || tok < TOK_UIDENT)
-        return 0;
-    n = own_scan(tk, '=', ';');
-    while (i < n)
-        if (tk[i] == '.' || tk[i] == TOK_ARROW)
-            i += 2;
-        else if (tk[i] == '[') {
-            d = 0;
-            do
-                d += tk[i] == '[' ? 1 : tk[i] == ']' ? -1 : 0;
-            while (++i < n && d);
-        } else
-            return 0;
-    return i == n && own_scan(tk, ';', ';') != n; /* stopped at '=' */
 }
 
 /* null constant in tk[i..]: 'nullptr', '0', '(void *)' null constant,
@@ -6424,8 +6501,32 @@ static void own_isub_escape(Sym *s, int off, int size, int assign)
             else
                 own_hand_on(o);
             own_grp_set(o, OWN_UNTR);
+            if (assign)
+                own_newval(o);
             o->gone = 1; /* like arrays of owners: not checked any more */
         }
+    }
+}
+
+/* 'v[i]' of an array of pointers at [off, off + size) is read: its value may
+   be any element.  'deref': only the memory behind it is used */
+static void own_isub_read(Sym *s, int off, int size, int deref)
+{
+    int i;
+    own_mark = NULL;
+    for (i = 0; i < own_n; ++i) {
+        struct own_var *o = &own_vars[i];
+        if (!o->isub || o->gone || o->sym != s || o->off < off || o->off >= off + size)
+            continue;
+        if (!o->dgrp)
+            own_grp_set(o, OWN_UNTR), o->gone = 1;
+        else if (deref)
+            ;
+        else if (!own_mark)
+            own_mark = o;
+        else if (own_bases(own_mark) != own_bases(o)
+                 && (own_bases(o) & ~own_bases(own_mark) & ~own_bit(o)))
+            own_hand_on(o);
     }
 }
 
@@ -6826,7 +6927,7 @@ static void own_arg(Sym *sa, struct own_var *mv)
 /* 'sc': plain pointers declared in scopes below it are not left */
 static void own_check_leaks(int from, const char *where, int sc)
 {
-    own_mask kept = own_kept(from, sc);
+    own_mask kept = own_kept();
     int i;
     if (nocode_wanted)
         return;
@@ -6861,7 +6962,8 @@ static void own_check_leaks(int from, const char *where, int sc)
             }
             continue;
         }
-        if (own_vars[i].kind == OWN_OWNER && (st == OWN_OWNED || st == OWN_MAYBE))
+        if (own_vars[i].kind == OWN_OWNER && (st == OWN_OWNED || st == OWN_MAYBE)
+            && !(own_vars[i].impl && own_hold(&own_vars[i], from, sc)))
         {
             char at[48];
             own_err(&own_vars[i], "%s '%s' %s owns a resource at %s (leak): release or move it%s",
@@ -6885,7 +6987,15 @@ static void own_leave(int from)
     signed char nidx[OWN_MAX];
     if (from >= own_n)
         return;
+    if (own_drv.v && own_drv.v - own_vars >= from)
+        own_drv_escape(); /* '({ char *q = p + 1; q; })' */
     own_check_leaks(from, "end of scope", local_scope);
+    for (i = from; i < own_n; ++i)
+        if (own_vars[i].impl && !own_hoisted(&own_vars[i]))
+            own_newval(&own_vars[i]); /* 'e = q + 1;': into what 'q' was into */
+    for (i = from; i < own_n; ++i)
+        if (own_vars[i].hdid && !own_hoisted(&own_vars[i]))
+            own_hold_end(&own_vars[i], from);
     for (i = from; i < own_n; ++i)
         if (own_vars[i].kind != OWN_OWNER)
             own_resolve(&own_vars[i]);
@@ -6995,7 +7105,9 @@ static void own_restore(struct own_snap *sn)
             if (o->gone)
                 continue;
             o->grp = sn->grp[i], o->grp_pos = sn->grp_pos[i];
-            o->did = sn->did[i], o->dgrp = sn->dgrp[i], o->dpos = sn->dpos[i];
+            if (sn->did[i]) /* (an id made since is still good) */
+                o->did = sn->did[i];
+            o->dgrp = sn->dgrp[i], o->dpos = sn->dpos[i];
             continue;
         }
         if (o->grp && o->grp_pos > sn->pos)
@@ -7043,6 +7155,13 @@ static void own_join_link(int *a, int *apos, int b, int bpos, int pos)
         *a = bpos > pos ? 0 : b, *apos = bpos;
 }
 
+/* a derived link made on one path only: 'e' may point into 'p' after
+   'if (c) e = p + 1;' */
+static int own_join_dgrp(int a, int b)
+{
+    return a == b ? a : -abs(a ? a : b);
+}
+
 /* join the current state (if reachable) into accumulator 'acc' */
 static void own_acc(struct own_snap *acc, int live)
 {
@@ -7056,7 +7175,14 @@ static void own_acc(struct own_snap *acc, int live)
             acc->st[i] = own_join(acc->st[i], st);
             acc->of[i] |= o->of; /* borrowed on any path */
             own_join_link(&acc->grp[i], &acc->grp_pos[i], o->grp, o->grp_pos, acc->pos);
-            own_join_link(&acc->dgrp[i], &acc->dpos[i], o->dgrp, o->dpos, acc->pos);
+            if ((acc->dgrp[i] && acc->dpos[i] <= acc->pos)
+                || (o->dgrp && o->dpos <= acc->pos))
+                own_join_link(&acc->dgrp[i], &acc->dpos[i], o->dgrp, o->dpos, acc->pos);
+            else {
+                acc->dgrp[i] = own_join_dgrp(acc->dgrp[i], o->dgrp);
+                if (acc->dpos[i] < o->dpos)
+                    acc->dpos[i] = o->dpos;
+            }
             if (!acc->did[i] || (o->did && o->did < acc->did[i]))
                 acc->did[i] = o->did; /* the older id */
         } else {
@@ -7084,20 +7210,19 @@ static void own_acc(struct own_snap *acc, int live)
                 acc->xoff[k] = o->isub ? o->off : -1;
                 acc->xst[k] = acc->live ? own_join(OWN_UNTR, ost) : ost;
                 acc->xgrp[k] = acc->live ? 0 : o->grp;
-                acc->xdgrp[k] = acc->live ? 0 : o->dgrp;
+                acc->xdgrp[k] = acc->live ? -abs(o->dgrp) : o->dgrp;
             } else {
                 acc->xst[k] = own_join(acc->xst[k], ost);
                 if (acc->xgrp[k] != o->grp)
                     acc->xgrp[k] = 0;
-                if (acc->xdgrp[k] != o->dgrp)
-                    acc->xdgrp[k] = 0;
+                acc->xdgrp[k] = own_join_dgrp(acc->xdgrp[k], o->dgrp);
             }
             seen |= 1u << k;
         }
         for (k = 0; k < acc->nx; ++k)
             if (!(seen >> k & 1)) /* not tracked on this path */
                 acc->xst[k] = own_join(acc->xst[k], OWN_UNTR),
-                acc->xgrp[k] = acc->xdgrp[k] = 0;
+                acc->xgrp[k] = 0, acc->xdgrp[k] = -abs(acc->xdgrp[k]);
     }
     acc->live = 1;
 }
@@ -9178,7 +9303,7 @@ static void cexpr_fold(void)
 
 ST_FUNC void unary(void)
 {
-    int n, t, align, size, r;
+    int n, t, align, size, r, star = own_star;
     CType type;
     Sym *s;
     AttributeDef ad;
@@ -9189,7 +9314,7 @@ ST_FUNC void unary(void)
 
     /* not own_res_call: an owner result is lost by the operator that
        uses it ('strdup(s)[0]', 'malloc(n) == NULL'), see own_res_lost() */
-    nd_call = 0;
+    nd_call = own_star = 0;
     type.ref = NULL;
     /* XXX: GCC 2.95.3 does not generate a table although it should be
        better here */
@@ -9334,7 +9459,8 @@ ST_FUNC void unary(void)
                 vpush(&type);
                 return;
             } else {
-                own_addrof = own_peek_store() ? 2 : 0;
+                /* '*(int *)p' uses the memory, not 'p' itself */
+                own_addrof = star && tok >= TOK_UIDENT ? 2 : 0, own_star = star;
                 unary();
                 own_addrof = 0;
                 gen_cast(&type);
@@ -9363,6 +9489,13 @@ ST_FUNC void unary(void)
               nocode_wanted = saved_nocode_wanted;
             skip(')');
         } else {
+            if (star && tok >= TOK_UIDENT) { /* '*(p)' */
+                t = tok;
+                next();
+                own_addrof = tok == ')' ? 2 : 0;
+                unget_tok(t);
+            } else
+                own_star = star;
             gexpr();
             skip(')');
         }
@@ -9370,7 +9503,7 @@ ST_FUNC void unary(void)
     case '*':
         next();
         /* 2: '*p = ...' writes through 'p', it does not assign 'p' */
-        own_addrof = tok >= TOK_UIDENT ? 2 : 0;
+        own_addrof = tok >= TOK_UIDENT ? 2 : 0, own_star = 1;
         unary();
         own_addrof = 0;
         indir();
@@ -9721,7 +9854,7 @@ ST_FUNC void unary(void)
     case TOK_DEC:
         t = tok;
         next();
-        own_addrof = own_peek_store() ? 2 : 0;
+        own_addrof = star && tok >= TOK_UIDENT ? 2 : 0, own_star = star;
         unary();
         own_addrof = 0;
         inc(0, t);
@@ -9862,6 +9995,9 @@ special_math_val:
 
         if (s->a.deprecated)
             depr_warn(s);
+        if (!s->a.own_impl && own_addrof != 2 && tok != '=' && tok != '['
+            && tok != TOK_ARROW)
+            s->a.own_used = 1; /* see own_hold() */
         if (s->a.owner || s->a.borrow || own_addrof || s->a.own_impl
             || (own_n && (own_is_sv(s) || own_is_psv_type(&s->type))))
             own_use(s);
@@ -9876,6 +10012,7 @@ special_math_val:
 	   Will be used by at least the x86 inline asm parser for
 	   regvars.  */
 	vtop->sym = s;
+        own_mark_set();
 
         if (r & VT_SYM) {
             vtop->c.i = 0;
@@ -9958,6 +10095,7 @@ special_math_val:
                     own_ich_step(cumofs, &s->type, b);
             } else
                 own_ich.sym = NULL;
+            own_mark_set();
         } else if (tok == '[') {
             /* 'v[constant]' of an owner array: see own_use_arr() */
             struct own_var *own_e = own_sidx;
@@ -9981,8 +10119,14 @@ special_math_val:
                 CType et = *pointed_type(&own_ich.type);
                 int al;
                 if (own_ix < 0) { /* 'v[i]': any element */
-                    own_isub_escape(own_ich.sym, own_ich.off,
-                        type_size(&own_ich.type, &al), 0);
+                    if (tok == '=' || own_ich.addrof == 1
+                        || (et.t & (VT_BTYPE | VT_ARRAY)) != VT_PTR)
+                        own_isub_escape(own_ich.sym, own_ich.off,
+                            type_size(&own_ich.type, &al), 0);
+                    else
+                        own_isub_read(own_ich.sym, own_ich.off,
+                            type_size(&own_ich.type, &al), own_ich.addrof == 2
+                            || tok == '[' || tok == TOK_ARROW);
                     own_ich.sym = NULL;
                 } else {
                     char b[16];
@@ -9991,6 +10135,7 @@ special_math_val:
                 }
             } else
                 own_ich.sym = NULL;
+            own_mark_set();
         } else if (tok == '(') {
             SValue ret;
             Sym *sa;
@@ -9998,7 +10143,7 @@ special_math_val:
             Sym *callee;
             TokenString *p, *p2;
             struct own_call ocall;
-            int noret, own_drv_al, out0 = own_out;
+            int noret, own_drv_al, own_drv_wk = 0;
             struct own_var *own_drv_src;
 
             /* function call  */
@@ -10102,14 +10247,15 @@ special_math_val:
                         own_res_call = 0;
                         own_argv = mv && mv->impl ? mv : NULL;
                         own_drv_push(); /* followed again after the call */
-                        own_out = own_arg_out(sa, noret, nb_args == 0 && own_drv_al >= 0);
                         expr_eq();
-                        own_out = out0;
                         own_lending = NULL, own_noesc = NULL, own_argv = NULL;
                         if (nb_args == 0 && own_drv_al >= 0 && !own_drv_src
-                            && (own_drv_src = own_drv_top()) && !own_drv.alias)
-                            own_drv_al = 0; /* 'strcpy(strchr(p, c), s)': into 'p' */
-                        if (noret && own_drv_top())
+                            && (own_drv_src = own_drv_top())) {
+                            if (!own_drv.alias)
+                                own_drv_al = 0; /* 'strcpy(strchr(p, c), s)': into 'p' */
+                            own_drv_wk = own_drv.weak;
+                        }
+                        if ((noret || (sa && sa->a.borrow)) && own_drv_top())
                             own_drv.v = NULL; /* 'puts(strchr(p, c))' */
                         own_drv_escape(); /* 'keep(strchr(p, c))' */
                         own_res_arg(sa);
@@ -10159,14 +10305,15 @@ special_math_val:
                         own_res_call = 0;
                         own_argv = mv && mv->impl ? mv : NULL;
                         own_drv_push(); /* followed again after the call */
-                        own_out = own_arg_out(sa, noret, nb_args == 0 && own_drv_al >= 0);
                         expr_eq();
-                        own_out = out0;
                         own_lending = NULL, own_noesc = NULL, own_argv = NULL;
                         if (nb_args == 0 && own_drv_al >= 0 && !own_drv_src
-                            && (own_drv_src = own_drv_top()) && !own_drv.alias)
-                            own_drv_al = 0; /* 'strcpy(strchr(p, c), s)': into 'p' */
-                        if (noret && own_drv_top())
+                            && (own_drv_src = own_drv_top())) {
+                            if (!own_drv.alias)
+                                own_drv_al = 0; /* 'strcpy(strchr(p, c), s)': into 'p' */
+                            own_drv_wk = own_drv.weak;
+                        }
+                        if ((noret || (sa && sa->a.borrow)) && own_drv_top())
                             own_drv.v = NULL; /* 'puts(strchr(p, c))' */
                         own_drv_escape(); /* 'keep(strchr(p, c))' */
                         own_res_arg(sa);
@@ -10259,6 +10406,7 @@ special_math_val:
                 if (own_drv_al >= 0) {
                     own_drv_push();
                     own_drv.v = own_drv_src, own_drv.alias = own_drv_al;
+                    own_drv.weak = own_drv_wk;
                     own_drv.sv = vtop, own_drv.ind = 0;
                 }
                 if (s->f.func_nodiscard
@@ -10499,20 +10647,17 @@ static int is_cond_bool(SValue *sv)
 static void expr_cond(void)
 {
     int tt, u, r1, r2, rc, t1, t2, islv, c, g;
-    int out0 = own_out;
+    struct own_drv d1;
     SValue sv;
     CType type;
 
-    if (out0 && own_n && !nocode_wanted && own_peek_cond())
-        own_out = 0; /* 'return q == end ? a : b;' only tests 'q' */
     expr_lor();
-    own_out = out0;
     if (tok == '?') {
         next();
-        /* the condition is only tested, but 'strchr(p, c) ?: s' is a
-           value that is not followed */
+        /* the condition is only tested, but 'strchr(p, c) ?: s' is a value */
+        d1.v = NULL;
         if (tok == ':' && gnu_ext)
-            own_drv_escape();
+            d1 = own_drv_take();
         own_drv_norm();
         if (own_drv.v && own_drv.sv >= vtop)
             own_drv.v = NULL;
@@ -10539,7 +10684,7 @@ static void expr_cond(void)
           nocode_wanted++;
         if (!g) {
           gexpr();
-          own_drv_escape(); /* 'c ? strchr(p, d) : s' is not followed */
+          d1 = own_drv_take(); /* 'c ? strchr(p, d) : s' */
         }
 
         if ((vtop->type.t & VT_BTYPE) == VT_FUNC)
@@ -10562,7 +10707,7 @@ static void expr_cond(void)
         skip(':');
         expr_cond();
         --own_cond;
-        own_drv_escape(); /* 'c ? s : strchr(p, d)' */
+        d1 = own_drv_join(d1, own_drv_take()); /* 'c ? s : strchr(p, d)' */
 
         if ((vtop->type.t & VT_BTYPE) == VT_FUNC)
           mk_pointer(&vtop->type);
@@ -10637,6 +10782,7 @@ static void expr_cond(void)
             gsym(tt);
         }
 
+        own_drv_put(d1);
         if (islv)
           indir();
     }
@@ -10669,7 +10815,7 @@ static void expr_eq(void)
                 && vtop->type.t == vtop->sym->type.t
                 && vtop->type.ref == vtop->sym->type.ref ? vtop->sym : NULL;
             struct own_var *amv = NULL, *noesc0 = own_noesc, *dmv = NULL;
-            int dal = 0, out0 = own_out;
+            int dal = 0, dwk = 0;
             mv = dst ? own_peek(0) : NULL;
             if (dst && !mv && dst->impl)
                 mv = own_peek_isub();
@@ -10694,18 +10840,14 @@ static void expr_eq(void)
             own_lending = dst && dst->kind != OWN_OWNER ? mv : NULL;
             if ((mv && mv->impl && dst->impl) || amv || dmv)
                 own_noesc = mv ? mv : amv ? amv : dmv; /* not an escape: an alias */
-            /* '*out = q;' hands 'q' on, not 'q = (q + 1);' */
-            if (!(dst && dst->dgrp) && own_holds_ptr(&vtop->type))
-                own_out = 1;
             expr_eq();
-            own_out = out0;
             own_lending = NULL, own_noesc = noesc0;
             if (own_res_call)
                 dmv = NULL;
             else if (!dmv && !amv && !mv && own_drv_top()
                      && (dst ? dst->impl : ilv || (isym
                          && (isym->type.t & (VT_BTYPE | VT_ARRAY)) == VT_PTR)))
-                dmv = own_drv.v, dal = own_drv.alias; /* 'q = strchr(p, c)' */
+                dmv = own_drv.v, dal = own_drv.alias, dwk = own_drv.weak; /* 'q = strchr(p, c)' */
             if (isym && (own_res_call || amv || dmv))
                 dst = own_impl_new(isym);
             if (!dst && ilv && (own_res_call || amv || dmv)) /* 's.p = malloc(n)' */
@@ -10717,22 +10859,31 @@ static void expr_eq(void)
             if (dst && dmv && dmv == own_drv_top())
                 own_drv.v = NULL; /* followed in 'dst' */
             own_drv_escape(); /* 'out->p = strchr(p, c)' */
+            if (dst && dst == dmv && dst->grp && !dst->dgrp) {
+                int i; /* 'q = p; q = q + 1;': from 'p' */
+                for (i = 0; i < own_n; ++i)
+                    if (&own_vars[i] != dst && own_vars[i].grp == dst->grp)
+                        dmv = &own_vars[i], dal = 0;
+            }
             if (dst && dmv && dst != dmv) {
                 own_newval(dst);
                 if (dal)
                     own_alias(dst, dmv); /* 'q = strcpy(p, s)' */
                 else
-                    own_derive(dst, dmv);
-            } else
+                    own_derive(dst, dmv, dwk);
+            } else if (!(dst && dst == dmv && dst->dgrp)) /* not 'q = q + 1' */
                 own_assign(dst, mv ? mv : amv);
             own_rlink(dst);
             own_sassign(&sdst, has_ssrc ? &ssrc : NULL);
+            if (dst && dst->impl && dst->dgrp)
+                own_mark = dst; /* '*out = r = q' */
         } else {
             vdup();
             expr_eq();
             gen_op(TOK_ASSIGN_OP(t));
         }
         vstore();
+        own_mark_set();
     }
 }
 
@@ -11291,18 +11442,14 @@ again:
 
     } else if (t == TOK_RETURN) {
         struct own_var *mv = NULL;
-        int out0;
         b = (func_vt.t & VT_BTYPE) != VT_VOID;
         if (tok != ';') {
             mv = own_peek(0);
             if (mv)
                 own_kids_check(mv, 0);
-            /* 'return q + 1;' hands 'q' on, 'return q == end;' does not */
-            out0 = own_out;
-            own_out = own_holds_ptr(&func_vt);
             gexpr();
-            own_out = out0;
-            own_drv_escape(); /* 'return strchr(p, c);' hands 'p' on */
+            /* 'return strchr(p, c);', 'return q + 1;' hand 'p' on */
+            own_drv_escape();
             own_return(mv);
             own_res_call = 0; /* 'return malloc(n);' hands it on */
             if (b) {
@@ -12281,7 +12428,7 @@ static void decl_initializer(init_params *p, CType *type, unsigned long c, int f
                it for compatibility below */
             || (type->t & VT_BTYPE) == VT_STRUCT)
         ) {
-        int ncw_prev = nocode_wanted, own_o = -1, own_sv = 0, out0;
+        int ncw_prev = nocode_wanted, own_o = -1, own_sv = 0;
         struct own_var *mv = NULL;
         struct own_path osrc;
         if ((flags & DIF_SIZE_ONLY) && !p->sec)
@@ -12305,10 +12452,7 @@ static void decl_initializer(init_params *p, CType *type, unsigned long c, int f
                 }
             }
         }
-        out0 = own_out;
-        own_out = own_holds_ptr(type);
 	parse_init_elem(!p->sec ? EXPR_ANY : EXPR_CONST);
-        own_out = out0;
         if (own_o >= 0 && !nocode_wanted) {
             if (own_sv) {
                 /* a struct member initialized from a struct value */
@@ -12963,7 +13107,7 @@ static void gen_function(Sym *sym)
     }
     tcc_debug_prolog_epilog(tcc_state, 0);
     func_vla_arg(sym);
-    own_n = 0, own_brk = own_sw = own_cont = NULL, own_pending = NULL, own_cur_call = NULL, own_out = 0;
+    own_n = 0, own_brk = own_sw = own_cont = NULL, own_pending = NULL, own_cur_call = NULL, own_mark = NULL, own_star = 0;
     own_rcall.v = NULL;
     own_nconflicts = own_nloops = own_cond = 0;
     own_sdot.sym = own_spending.sym = own_slast.sym = NULL, own_si.ref = NULL;
@@ -13507,7 +13651,7 @@ static int decl(int l)
                             struct own_var *io, *amv = NULL, *noesc0 = own_noesc;
                             struct own_var *dmv = NULL, *sdrv;
                             struct own_drv outer;
-                            int dal = 0, keep0 = own_drv_keep;
+                            int dal = 0, dwk = 0, keep0 = own_drv_keep;
                             if (own_n && !(amv = own_peek(0)))
                                 amv = own_peek_isub();
                             if (amv && !amv->impl)
@@ -13528,7 +13672,7 @@ static int decl(int l)
                             sdrv = own_drv_stored.v && own_drv_stored.v->impl
                                 ? own_drv_stored.v : NULL;
                             if (!amv && !dmv && sdrv)
-                                dmv = sdrv, dal = own_drv_stored.alias;
+                                dmv = sdrv, dal = own_drv_stored.alias, dwk = own_drv_stored.weak;
                             own_drv_stored = outer;
                             if (own_res_stored && (io = own_impl_new(sym_find(v)))) {
                                 own_newval(io);
@@ -13546,7 +13690,7 @@ static int decl(int l)
                                 if (dal)
                                     own_alias(io, dmv);
                                 else
-                                    own_derive(io, dmv);
+                                    own_derive(io, dmv, dwk);
                                 if (dmv == sdrv)
                                     sdrv = NULL; /* followed in 'io' */
                             }
