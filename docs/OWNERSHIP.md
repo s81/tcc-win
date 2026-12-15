@@ -275,7 +275,13 @@ array members, not `&p[i][j]` of a `char **p`) or by the result of
 it, owns nothing: it is never a leak and cannot release the memory, but it
 is invalid once `p` (or an alias of it) is released. Pointers derived from
 it are invalid then too. A derived pointer that is returned, passed to a
-function that may keep it or stored where it lives on (`*out = q`) hands `p` on. When `p` gets a new value, the pointers derived
+function that may keep it or stored where it lives on (`*out = q`) hands
+`p` on; one that is only compared, subtracted or dereferenced
+(`*out = tab[q - b]`) does not. After `r = c ? q : s` or a store on one path
+only, `r` may point into `p`: handing `r` on hands `p` on, but using `r`
+after `p` was released is not reported. If `p` goes out of scope while a
+pointer of an outer block points into it, `p` is a leak only if that pointer
+is never handed on. When `p` gets a new value, the pointers derived
 from its old value point into the memory of its old aliases. A result of
 these functions that is returned, passed to another function or stored in
 an untracked place hands `p` on; one that is only tested

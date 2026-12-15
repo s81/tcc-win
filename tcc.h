@@ -546,7 +546,8 @@ struct SymAttr {
                         taken if the function returns non-null */
     own_impl    : 1, /* local pointer tracked as an owner because it got
                         the result of an [[owner]] call ('p = malloc(n)') */
-    xxxx        : 7; /* not used */
+    own_used    : 1, /* value used before it was tracked, or handed on */
+    xxxx        : 6; /* not used */
 };
 
 /* function attributes or temporary attributes for parsing */

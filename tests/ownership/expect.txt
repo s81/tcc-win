@@ -116,3 +116,15 @@ err_plain_derived_branch_return.c use of pointer 'e' after the memory it points 
 err_plain_derived_return_arg.c pointer 'p' still owns a resource at 'return' (leak)
 err_plain_derived_alias_newval.c use of pointer 'r' after the memory it points into was released
 err_plain_derived_store_diff.c pointer 'p' still owns a resource at end of scope (leak)
+err_plain_derived_store_index.c pointer 'p' still owns a resource at end of scope (leak)
+err_plain_derived_store_nested.c pointer 'p' still owns a resource at end of scope (leak)
+err_plain_derived_member_assign.c pointer 'p' still owns a resource at end of scope (leak)
+err_plain_derived_loop_leak.c pointer 'p' still owns a resource at end of scope (leak)
+err_plain_derived_outer_leak.c pointer 'p' still owns a resource at end of scope (leak)
+err_plain_derived_elem_read.c pointer 'p' still owns a resource at end of scope (leak)
+err_plain_derived_cond_leak.c pointer 'p' still owns a resource at end of scope (leak)
+err_plain_derived_cast_leak.c pointer 'p' still owns a resource at end of scope (leak)
+err_plain_derived_cond_uaf.c use of pointer 'r' after the memory it points into was released
+err_plain_cast_compound.c use of pointer 'p' after it was released
+err_plain_cast_read.c use of pointer 'p' after it was released
+err_plain_cast_paren.c use of pointer 'p' after it was released
