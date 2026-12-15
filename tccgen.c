@@ -4578,7 +4578,7 @@ static int own_addrof; /* 1: the next name follows a "&", 2: a "*" */
 /* owner whose use does not create an alias (null test, [[borrow]] argument) */
 static struct own_var *own_noesc;
 static struct own_var *own_argv; /* plain pointer passed as an argument */
-static int own_in_return; /* parsing a 'return' value that may hold a pointer */
+static int own_out; /* parsing a returned or passed on value that may hold a pointer */
 static struct own_var *own_pending; /* variable that is about to be assigned */
 static struct own_snap *own_brk, *own_sw;
 static struct own_snap *own_cont; /* states at 'continue' of the loop */
@@ -5716,7 +5716,7 @@ static void own_use_o(struct own_var *o, int addrof)
                which then owns the resource: not checked any more.  One
                that is returned or passed on ('q = p + 1; return q;') keeps
                the memory it points into too */
-            if (o->dgrp && (o == own_argv || own_in_return))
+            if (o->dgrp && (o == own_argv || own_out))
                 own_hand_on(o);
             else
                 own_grp_set(o, OWN_UNTR);
@@ -5953,6 +5953,21 @@ static int own_scan(int *tk, int end1, int end2)
     begin_macro(ts, 1);
     next();
     return r;
+}
+
+static int own_holds_ptr(CType *type)
+{
+    int bt = type->t & VT_BTYPE;
+    return bt == VT_PTR || bt == VT_STRUCT;
+}
+
+/* 'own_out' for an argument: may the callee keep a pointer in it?  'drv':
+   its result points into this argument, so it goes where the result goes */
+static int own_arg_out(Sym *sa, int noret, int drv)
+{
+    if (drv || (!sa && !noret))
+        return own_out;
+    return !noret && !sa->a.borrow && own_holds_ptr(&sa->type);
 }
 
 /* does the condition of 'c ? a : b' follow (not of 'p ?: s', a value)? */
@@ -9933,7 +9948,7 @@ special_math_val:
             Sym *callee;
             TokenString *p, *p2;
             struct own_call ocall;
-            int noret, own_drv_al;
+            int noret, own_drv_al, out0 = own_out;
             struct own_var *own_drv_src;
 
             /* function call  */
@@ -10037,7 +10052,9 @@ special_math_val:
                         own_res_call = 0;
                         own_argv = mv && mv->impl ? mv : NULL;
                         own_drv_push(); /* followed again after the call */
+                        own_out = own_arg_out(sa, noret, nb_args == 0 && own_drv_al >= 0);
                         expr_eq();
+                        own_out = out0;
                         own_lending = NULL, own_noesc = NULL, own_argv = NULL;
                         if (nb_args == 0 && own_drv_al >= 0 && !own_drv_src
                             && (own_drv_src = own_drv_top()) && !own_drv.alias)
@@ -10092,7 +10109,9 @@ special_math_val:
                         own_res_call = 0;
                         own_argv = mv && mv->impl ? mv : NULL;
                         own_drv_push(); /* followed again after the call */
+                        own_out = own_arg_out(sa, noret, nb_args == 0 && own_drv_al >= 0);
                         expr_eq();
+                        own_out = out0;
                         own_lending = NULL, own_noesc = NULL, own_argv = NULL;
                         if (nb_args == 0 && own_drv_al >= 0 && !own_drv_src
                             && (own_drv_src = own_drv_top()) && !own_drv.alias)
@@ -10430,14 +10449,14 @@ static int is_cond_bool(SValue *sv)
 static void expr_cond(void)
 {
     int tt, u, r1, r2, rc, t1, t2, islv, c, g;
-    int ret0 = own_in_return;
+    int out0 = own_out;
     SValue sv;
     CType type;
 
-    if (ret0 && own_n && !nocode_wanted && own_peek_cond())
-        own_in_return = 0; /* 'return q == end ? a : b;' only tests 'q' */
+    if (out0 && own_n && !nocode_wanted && own_peek_cond())
+        own_out = 0; /* 'return q == end ? a : b;' only tests 'q' */
     expr_lor();
-    own_in_return = ret0;
+    own_out = out0;
     if (tok == '?') {
         next();
         /* the condition is only tested, but 'strchr(p, c) ?: s' is a
@@ -11218,18 +11237,17 @@ again:
 
     } else if (t == TOK_RETURN) {
         struct own_var *mv = NULL;
-        int ret0;
+        int out0;
         b = (func_vt.t & VT_BTYPE) != VT_VOID;
         if (tok != ';') {
             mv = own_peek(0);
             if (mv)
                 own_kids_check(mv, 0);
             /* 'return q + 1;' hands 'q' on, 'return q == end;' does not */
-            ret0 = own_in_return;
-            own_in_return = (func_vt.t & VT_BTYPE) == VT_PTR
-                || (func_vt.t & VT_BTYPE) == VT_STRUCT;
+            out0 = own_out;
+            own_out = own_holds_ptr(&func_vt);
             gexpr();
-            own_in_return = ret0;
+            own_out = out0;
             own_drv_escape(); /* 'return strchr(p, c);' hands 'p' on */
             own_return(mv);
             own_res_call = 0; /* 'return malloc(n);' hands it on */
@@ -12888,7 +12906,7 @@ static void gen_function(Sym *sym)
     }
     tcc_debug_prolog_epilog(tcc_state, 0);
     func_vla_arg(sym);
-    own_n = 0, own_brk = own_sw = own_cont = NULL, own_pending = NULL, own_cur_call = NULL, own_in_return = 0;
+    own_n = 0, own_brk = own_sw = own_cont = NULL, own_pending = NULL, own_cur_call = NULL, own_out = 0;
     own_rcall.v = NULL;
     own_nconflicts = own_nloops = own_cond = 0;
     own_sdot.sym = own_spending.sym = own_slast.sym = NULL, own_si.ref = NULL;
